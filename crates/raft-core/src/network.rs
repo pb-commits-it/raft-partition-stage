@@ -15,11 +15,20 @@ pub struct InFlightMsg {
     pub payload: RpcPayload,
 }
 
+/// One-shot directed fault rule targeting `InstallSnapshotReq` chunks on `(from -> to)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotChunkFaultRule {
+    pub drop_chunk: Option<u32>,
+    pub reorder_delay_ticks: u64,
+    pub duplicate_chunk: Option<u32>,
+}
+
 /// Deterministic virtual network supporting independent directed `(from -> to)` links.
 #[derive(Debug, Clone)]
 pub struct NetworkMatrix {
     node_count: u8,
     links: BTreeMap<(NodeId, NodeId), LinkState>,
+    chunk_faults: Vec<((NodeId, NodeId), SnapshotChunkFaultRule)>,
     in_flight: BTreeMap<(u64, u64), InFlightMsg>,
     history: Vec<MessageTrace>,
     forced_drops: BTreeSet<u64>,
@@ -40,10 +49,28 @@ impl NetworkMatrix {
         Self {
             node_count,
             links,
+            chunk_faults: Vec::new(),
             in_flight: BTreeMap::new(),
             history: Vec::new(),
             forced_drops: BTreeSet::new(),
             next_msg_id: 1,
+        }
+    }
+
+    /// Configures a deterministic one-shot snapshot chunk fault rule on `(from -> to)`.
+    pub fn set_snapshot_chunk_fault(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        rule: SnapshotChunkFaultRule,
+    ) {
+        if from == to || from.0 >= self.node_count || to.0 >= self.node_count {
+            return;
+        }
+        if let Some((_, existing)) = self.chunk_faults.iter_mut().find(|(k, _)| *k == (from, to)) {
+            *existing = rule;
+        } else {
+            self.chunk_faults.push(((from, to), rule));
         }
     }
 
@@ -99,6 +126,9 @@ impl NetworkMatrix {
             RpcPayload::AppendEntriesReq { entries, .. } => {
                 u32::try_from(entries.len()).unwrap_or(u32::MAX)
             }
+            RpcPayload::InstallSnapshotReq { entries, .. } => {
+                u32::try_from(entries.len()).unwrap_or(u32::MAX)
+            }
             _ => 0,
         };
         let vote_granted = match &payload {
@@ -108,6 +138,7 @@ impl NetworkMatrix {
         };
         let success = match &payload {
             RpcPayload::AppendEntriesResp { success, .. } => Some(*success),
+            RpcPayload::InstallSnapshotResp { accepted, .. } => Some(*accepted),
             _ => None,
         };
         let read_ctx = match &payload {
@@ -115,8 +146,17 @@ impl NetworkMatrix {
             | RpcPayload::AppendEntriesResp { read_ctx, .. } => *read_ctx,
             _ => None,
         };
+        let (chunk_index, total_chunks) = match &payload {
+            RpcPayload::InstallSnapshotReq {
+                chunk_index,
+                total_chunks,
+                ..
+            } => (Some(*chunk_index), Some(*total_chunks)),
+            RpcPayload::InstallSnapshotResp { chunk_index, .. } => (Some(*chunk_index), None),
+            _ => (None, None),
+        };
 
-        let status = if !link.up {
+        let mut status = if !link.up {
             MsgStatus::DroppedByLink
         } else if link.drop_heartbeats_only && payload.is_heartbeat() {
             MsgStatus::DroppedByHeartbeatFilter
@@ -130,22 +170,64 @@ impl NetworkMatrix {
             MsgStatus::InFlight
         };
 
+        // Evaluate snapshot chunk faults ONLY on messages that would otherwise be InFlight.
+        let mut deliver_tick = deliver_tick;
+        let mut reordered = false;
+        let mut should_duplicate = false;
+        if status == MsgStatus::InFlight {
+            if let RpcPayload::InstallSnapshotReq {
+                chunk_index: c_idx, ..
+            } = &payload
+            {
+                if let Some((_, rule)) =
+                    self.chunk_faults.iter_mut().find(|(k, _)| *k == (from, to))
+                {
+                    if rule.drop_chunk == Some(*c_idx) {
+                        rule.drop_chunk = None;
+                        status = MsgStatus::DroppedByChunkFault;
+                    } else {
+                        if rule.reorder_delay_ticks > 0 && *c_idx == 0 {
+                            deliver_tick = deliver_tick.saturating_add(rule.reorder_delay_ticks);
+                            reordered = true;
+                            rule.reorder_delay_ticks = 0;
+                        }
+                        if rule.duplicate_chunk == Some(*c_idx) {
+                            rule.duplicate_chunk = None;
+                            should_duplicate = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let kind = payload.kind_tag().to_string();
+        let term = payload.term();
+
         self.history.push(MessageTrace {
             msg_id,
             from,
             to,
             send_tick: now_tick,
             deliver_tick,
-            kind: payload.kind_tag().to_string(),
-            term: payload.term(),
+            kind: kind.clone(),
+            term,
             entry_count,
             vote_granted,
             success,
             read_ctx,
             status,
+            chunk_index,
+            total_chunks,
+            reordered,
+            duplicated: false,
         });
 
         if status == MsgStatus::InFlight {
+            let dup_payload = if should_duplicate {
+                Some(payload.clone())
+            } else {
+                None
+            };
             self.in_flight.insert(
                 (deliver_tick, msg_id),
                 InFlightMsg {
@@ -157,6 +239,47 @@ impl NetworkMatrix {
                     payload,
                 },
             );
+            if let Some(dup_p) = dup_payload {
+                let dup_msg_id = self.next_msg_id;
+                self.next_msg_id += 1;
+                let dup_deliver_tick = deliver_tick.saturating_add(1);
+                let dup_status = if self.forced_drops.contains(&dup_msg_id) {
+                    MsgStatus::DroppedByUser
+                } else {
+                    MsgStatus::InFlight
+                };
+                self.history.push(MessageTrace {
+                    msg_id: dup_msg_id,
+                    from,
+                    to,
+                    send_tick: now_tick,
+                    deliver_tick: dup_deliver_tick,
+                    kind,
+                    term,
+                    entry_count,
+                    vote_granted,
+                    success,
+                    read_ctx,
+                    status: dup_status,
+                    chunk_index,
+                    total_chunks,
+                    reordered,
+                    duplicated: true,
+                });
+                if dup_status == MsgStatus::InFlight {
+                    self.in_flight.insert(
+                        (dup_deliver_tick, dup_msg_id),
+                        InFlightMsg {
+                            msg_id: dup_msg_id,
+                            from,
+                            to,
+                            send_tick: now_tick,
+                            deliver_tick: dup_deliver_tick,
+                            payload: dup_p,
+                        },
+                    );
+                }
+            }
         }
 
         msg_id

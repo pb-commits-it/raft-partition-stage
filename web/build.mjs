@@ -8,10 +8,16 @@ const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(WEB_DIR, "..");
 const DIST_DIR = path.join(WEB_DIR, "dist");
 const WASM_PATH = path.join(REPO_ROOT, "dist", "raft_stage.wasm");
+const WASM_BUILD_META_PATH = path.join(REPO_ROOT, "dist", "wasm-build-meta.json");
 
 if (!fs.existsSync(WASM_PATH)) {
   throw new Error(`Missing WASM binary at ${WASM_PATH}; run ./scripts/build_wasm.sh first`);
 }
+
+const wasmBuildMeta = fs.existsSync(WASM_BUILD_META_PATH)
+  ? JSON.parse(fs.readFileSync(WASM_BUILD_META_PATH, "utf8"))
+  : null;
+const wasmOptApplied = Boolean(wasmBuildMeta?.wasm_opt_applied);
 
 fs.rmSync(DIST_DIR, { recursive: true, force: true });
 fs.mkdirSync(path.join(DIST_DIR, "fonts"), { recursive: true });
@@ -41,11 +47,12 @@ const draftMeta = {
   wasmRawBytes: wasmBuf.length,
   wasmGzipBytes,
   wasmBrotliBytes,
-  embeddedJsBytes: provisionalJs.length + 180,
+  embeddedJsBytes: provisionalJs.length + 220,
   embeddedJsGzipBytes: zlib.gzipSync(provisionalJs, { level: 9 }).length,
   embeddedJsBrotliBytes: zlib.brotliCompressSync(provisionalJs, {
     params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
   }).length,
+  wasmOptApplied,
 };
 const firstJs = `window.__RAFT_WASM_META__=${JSON.stringify(draftMeta)};window.__RAFT_WASM_B64__="${wasmB64}";\n`;
 const firstBuf = Buffer.from(firstJs, "utf8");
@@ -58,6 +65,7 @@ const exactMeta = {
   embeddedJsBrotliBytes: zlib.brotliCompressSync(firstBuf, {
     params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
   }).length,
+  wasmOptApplied,
 };
 const finalWasmJs = `window.__RAFT_WASM_META__=${JSON.stringify(exactMeta)};window.__RAFT_WASM_B64__="${wasmB64}";\n`;
 fs.writeFileSync(path.join(DIST_DIR, "raft-wasm.js"), finalWasmJs, "utf8");
@@ -79,6 +87,7 @@ const cssBuf = fs.readFileSync(path.join(DIST_DIR, "styles.css"));
 const htmlBuf = fs.readFileSync(path.join(DIST_DIR, "index.html"));
 
 const metrics = {
+  wasmOptApplied,
   wasmRawBytes: wasmBuf.length,
   wasmRawKiB: Number((wasmBuf.length / 1024).toFixed(1)),
   wasmGzipBytes,

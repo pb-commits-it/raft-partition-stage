@@ -5,9 +5,9 @@ use raft_core::{
 };
 
 #[test]
-fn all_six_presets_satisfy_safety_and_expected_signatures() {
+fn all_presets_satisfy_safety_and_expected_signatures() {
     let presets = all_presets();
-    assert_eq!(presets.len(), 6, "expected exactly 6 built-in presets");
+    assert_eq!(presets.len(), 7, "expected exactly 7 built-in presets");
 
     for meta in &presets {
         let spec = preset_spec(&meta.id).expect("preset must load");
@@ -63,6 +63,7 @@ fn chaos_fuzz_500_seeds_preserves_all_five_raft_invariants_and_read_index_linear
             election_timeout_max: 26,
             heartbeat_interval: 5,
             lease_duration: 11,
+            ..RaftFlags::default()
         };
 
         let mut spec = ScenarioSpec::new(node_count, seed, max_ticks, flags);
@@ -183,6 +184,7 @@ fn single_voter_commits_without_learners_and_joint_config_completes_when_noop_di
         election_timeout_max: 24,
         heartbeat_interval: 5,
         lease_duration: 10,
+        ..RaftFlags::default()
     };
     let mut single = ScenarioSpec::new(3, 19, 80, flags);
     single.initial_voters = vec![NodeId(0)];

@@ -420,7 +420,21 @@ fn url_codec_round_trips_all_presets_and_custom_events() {
     for meta in all_presets() {
         let spec = preset_spec(&meta.id).expect("preset must exist");
         let encoded = encode_url_state(&spec, 42).expect("encode preset");
-        assert!(encoded.starts_with("v=1&"));
+        if spec.uses_v2_features() {
+            assert!(
+                encoded.starts_with("v=2&"),
+                "v0.2 preset {} must encode with v=2&, got {}",
+                meta.id,
+                encoded
+            );
+        } else {
+            assert!(
+                encoded.starts_with("v=1&"),
+                "v0.1 preset {} must encode with v=1&, got {}",
+                meta.id,
+                encoded
+            );
+        }
         assert!(encoded.len() <= 4096);
         let (decoded, tick) = decode_url_state(&encoded).expect("decode preset");
         assert_eq!(tick, 42);
@@ -453,9 +467,34 @@ fn url_codec_round_trips_all_presets_and_custom_events() {
         action: EventAction::DropInFlightMsg { msg_id: 17 },
     });
     let enc = encode_url_state(&custom, 77).expect("encode custom");
+    assert!(enc.starts_with("v=1&"));
     let (dec, t) = decode_url_state(&enc).expect("decode custom");
     assert_eq!(t, 77);
     assert_eq!(dec, custom);
+
+    // Adding snapshot flags/events upgrades URL prefix to v=2& and round-trips cleanly.
+    let mut v2_custom = custom;
+    v2_custom.flags.snapshot_threshold = 4;
+    v2_custom.flags.snapshot_chunk_entries = 3;
+    v2_custom.events.push(ScheduledEvent {
+        at_tick: 65,
+        action: EventAction::TriggerSnapshot { node: NodeId(0) },
+    });
+    v2_custom.events.push(ScheduledEvent {
+        at_tick: 70,
+        action: EventAction::SetSnapshotChunkFault {
+            from: NodeId(0),
+            to: NodeId(4),
+            drop_chunk: Some(1),
+            reorder_delay_ticks: 6,
+            duplicate_chunk: Some(0),
+        },
+    });
+    let enc_v2 = encode_url_state(&v2_custom, 80).expect("encode v2 custom");
+    assert!(enc_v2.starts_with("v=2&"));
+    let (dec_v2, t_v2) = decode_url_state(&enc_v2).expect("decode v2 custom");
+    assert_eq!(t_v2, 80);
+    assert_eq!(dec_v2, v2_custom);
 
     // Reject malformed, oversized, >53-bit integer overflow, and excessive timer URLs cleanly.
     assert!(decode_url_state("v=99&p=bad").is_err());

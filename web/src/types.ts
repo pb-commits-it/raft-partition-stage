@@ -11,6 +11,8 @@ export interface RaftFlags {
   election_timeout_max: number;
   heartbeat_interval: number;
   lease_duration: number;
+  snapshot_threshold?: number;
+  snapshot_chunk_entries?: number;
 }
 
 export type EventAction =
@@ -32,7 +34,17 @@ export type EventAction =
   | { CrashNode: { node: number } }
   | { RestartNode: { node: number } }
   | { StartConfigChange: { new_voters: number[] } }
-  | { DropInFlightMsg: { msg_id: number } };
+  | { DropInFlightMsg: { msg_id: number } }
+  | { TriggerSnapshot: { node: number } }
+  | {
+      SetSnapshotChunkFault: {
+        from: number;
+        to: number;
+        drop_chunk: number | null;
+        reorder_delay_ticks: number;
+        duplicate_chunk: number | null;
+      };
+    };
 
 export interface ScheduledEvent {
   at_tick: number;
@@ -72,6 +84,8 @@ export interface NodeSummary {
   is_joint: boolean;
   is_learner: boolean;
   election_progress_pct: number;
+  snapshot_last_index: number;
+  snapshot_last_term: number;
 }
 
 export interface TickSummary {
@@ -124,6 +138,9 @@ export interface NodeDetail {
   config: ClusterConfig;
   log: LogEntry[];
   kv_store: Record<string, number>;
+  snapshot_last_index: number;
+  snapshot_last_term: number;
+  snapshot_kv_count: number;
 }
 
 export interface TickDetail {
@@ -146,6 +163,10 @@ export interface MessageTrace {
   success: boolean | null;
   read_ctx: number | null;
   status: string;
+  chunk_index: number | null;
+  total_chunks: number | null;
+  reordered: boolean;
+  duplicated: boolean;
 }
 
 export type ClientOpKind =
@@ -217,6 +238,12 @@ export interface SimMetrics {
   dropped_by_loss_rate: number;
   dropped_by_user: number;
   dropped_node_crashed: number;
+  snapshots_taken: number;
+  snapshots_installed: number;
+  snapshot_chunks_sent: number;
+  snapshot_chunks_dropped: number;
+  snapshot_chunks_reordered: number;
+  snapshot_chunks_duplicated: number;
 }
 
 export interface CounterfactualSummary {
@@ -254,6 +281,7 @@ export interface WasmBundleMeta {
   embeddedJsBytes: number;
   embeddedJsGzipBytes: number;
   embeddedJsBrotliBytes: number;
+  wasmOptApplied?: boolean;
 }
 
 export const NODE_LABELS = ["A", "B", "C", "D", "E"] as const;

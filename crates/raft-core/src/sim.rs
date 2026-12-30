@@ -6,20 +6,24 @@ use crate::model::{
     LogEntry, MsgStatus, NodeId, Role, SafetyAudit, ScenarioSpec, SimMetrics, SimulationResult,
     TickDetail, TickSummary,
 };
-use crate::network::NetworkMatrix;
+use crate::network::{NetworkMatrix, SnapshotChunkFaultRule};
 use crate::raft::{NodeEffect, OutboundRpc, RaftNode};
 use crate::rng::SplitMix64;
 use crate::sha256::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Tracks all 5 Ongaro Figure 3 safety invariants continuously across every simulation tick.
+/// Tracks all 5 Ongaro Figure 3 safety invariants continuously across every simulation tick,
+/// including compaction boundaries and installed snapshots.
 struct InvariantTracker {
     audit: SafetyAudit,
     leaders_by_term: BTreeMap<u64, NodeId>,
     leader_logs: BTreeMap<(u64, NodeId), Vec<LogEntry>>,
+    leader_snapshot_floor: Vec<((u64, NodeId), u64)>,
     committed_entries: BTreeMap<u64, LogEntry>,
+    committed_kv_frontier: u64,
+    committed_kv_state: BTreeMap<String, i64>,
+    committed_kv_by_index: Vec<BTreeMap<String, i64>>,
     applied_entries: BTreeMap<u64, LogEntry>,
-    recorded_applied_up_to: BTreeMap<NodeId, u64>,
 }
 
 impl InvariantTracker {
@@ -28,72 +32,139 @@ impl InvariantTracker {
             audit: SafetyAudit::new(),
             leaders_by_term: BTreeMap::new(),
             leader_logs: BTreeMap::new(),
+            leader_snapshot_floor: Vec::new(),
             committed_entries: BTreeMap::new(),
+            committed_kv_frontier: 0,
+            committed_kv_state: BTreeMap::new(),
+            committed_kv_by_index: vec![BTreeMap::new()],
             applied_entries: BTreeMap::new(),
-            recorded_applied_up_to: BTreeMap::new(),
+        }
+    }
+
+    fn record_committed_entry(&mut self, tick: u64, entry: &LogEntry) {
+        if let Some(existing) = self.committed_entries.get(&entry.index) {
+            if existing != entry {
+                self.audit.state_machine_safety = false;
+                self.audit.violations.push(format!(
+                    "tick {tick}: conflicting committed entry at index {}",
+                    entry.index
+                ));
+            }
+        } else {
+            self.committed_entries.insert(entry.index, entry.clone());
+            self.advance_committed_kv();
+        }
+    }
+
+    fn advance_committed_kv(&mut self) {
+        while let Some(entry) = self
+            .committed_entries
+            .get(&self.committed_kv_frontier.saturating_add(1))
+        {
+            self.committed_kv_frontier = self.committed_kv_frontier.saturating_add(1);
+            match &entry.command {
+                Command::NoOp | Command::ConfigJoint { .. } | Command::ConfigFinal { .. } => {}
+                Command::Put { key, value, .. } => {
+                    self.committed_kv_state.insert(key.clone(), *value);
+                }
+                Command::Cas {
+                    key,
+                    expected,
+                    new_value,
+                    ..
+                } => {
+                    if self.committed_kv_state.get(key).copied() == *expected {
+                        self.committed_kv_state.insert(key.clone(), *new_value);
+                    }
+                }
+            }
+            self.committed_kv_by_index
+                .push(self.committed_kv_state.clone());
+        }
+    }
+
+    fn record_applied_entry(&mut self, tick: u64, node_id: NodeId, entry: &LogEntry) {
+        if let Some(existing) = self.applied_entries.get(&entry.index) {
+            if existing != entry {
+                self.audit.state_machine_safety = false;
+                self.audit.violations.push(format!(
+                    "tick {tick}: node {node_id} applied conflicting entry at index {}",
+                    entry.index
+                ));
+            }
+        } else {
+            self.applied_entries.insert(entry.index, entry.clone());
+        }
+    }
+
+    fn verify_snapshot_state(
+        &mut self,
+        tick: u64,
+        node_id: NodeId,
+        snapshot_last_index: u64,
+        snapshot_last_term: u64,
+        snapshot_kv: &BTreeMap<String, i64>,
+    ) {
+        if snapshot_last_index == 0 {
+            return;
+        }
+        let expected_kv = usize::try_from(snapshot_last_index)
+            .ok()
+            .and_then(|idx| self.committed_kv_by_index.get(idx));
+        match (
+            self.committed_entries.get(&snapshot_last_index),
+            expected_kv,
+        ) {
+            (Some(committed), Some(expected_kv)) => {
+                if committed.term != snapshot_last_term {
+                    self.audit.state_machine_safety = false;
+                    self.audit.violations.push(format!(
+                        "tick {tick}: node {node_id} snapshot term mismatch at index {snapshot_last_index} (got {snapshot_last_term}, expected {})",
+                        committed.term
+                    ));
+                }
+                if snapshot_kv != expected_kv {
+                    self.audit.state_machine_safety = false;
+                    self.audit.violations.push(format!(
+                        "tick {tick}: node {node_id} snapshot KV state mismatch at index {snapshot_last_index}"
+                    ));
+                }
+            }
+            _ => {
+                self.audit.state_machine_safety = false;
+                self.audit.violations.push(format!(
+                    "tick {tick}: node {node_id} snapshot at index {snapshot_last_index} missing from committed entry history"
+                ));
+            }
         }
     }
 
     fn check_tick(&mut self, tick: u64, nodes: &[RaftNode]) {
-        // 1. Election Safety & 2. Leader Append-Only & 4. Leader Completeness
+        // 1. Election Safety, 2. Leader Append-Only, 4. Leader Completeness, 5. State Machine Safety
         for node in nodes {
             if node.crashed {
                 continue;
             }
-            // Record any newly committed entries
-            for idx in 1..=node.commit_index {
-                if let Ok(pos) = usize::try_from(idx - 1) {
-                    if let Some(entry) = node.log.get(pos) {
-                        if let Some(existing) = self.committed_entries.get(&idx) {
-                            if existing != entry {
-                                self.audit.state_machine_safety = false;
-                                self.audit.violations.push(format!(
-                                    "tick {tick}: conflicting committed entry at index {idx}"
-                                ));
-                            }
-                        } else {
-                            self.committed_entries.insert(idx, entry.clone());
-                        }
+            // Record any uncompacted committed entries still visible in node.log.
+            let first_uncompacted = node.snapshot_last_index.saturating_add(1);
+            if node.commit_index >= first_uncompacted {
+                for idx in first_uncompacted..=node.commit_index {
+                    if let Some(entry) = node.entry_at(idx) {
+                        self.record_committed_entry(tick, entry);
                     }
                 }
             }
 
-            // 5. State Machine Safety (check newly applied entries on every node)
-            let prev_applied = self
-                .recorded_applied_up_to
-                .get(&node.id)
-                .copied()
-                .unwrap_or(0);
-            if node.last_applied < prev_applied {
-                // Node restarted and is replaying from 0; verify replayed entries match global log.
-                self.recorded_applied_up_to
-                    .insert(node.id, node.last_applied);
+            // Verify snapshot boundary consistency against committed history.
+            if node.snapshot_last_index > 0 {
+                self.verify_snapshot_state(
+                    tick,
+                    node.id,
+                    node.snapshot_last_index,
+                    node.snapshot_last_term,
+                    &node.snapshot_kv,
+                );
             }
-            let start_idx = self
-                .recorded_applied_up_to
-                .get(&node.id)
-                .copied()
-                .unwrap_or(0)
-                + 1;
-            for idx in start_idx..=node.last_applied {
-                if let Ok(pos) = usize::try_from(idx - 1) {
-                    if let Some(entry) = node.log.get(pos) {
-                        if let Some(existing) = self.applied_entries.get(&idx) {
-                            if existing != entry {
-                                self.audit.state_machine_safety = false;
-                                self.audit.violations.push(format!(
-                                    "tick {tick}: node {} applied conflicting entry at index {idx}",
-                                    node.id
-                                ));
-                            }
-                        } else {
-                            self.applied_entries.insert(idx, entry.clone());
-                        }
-                    }
-                }
-            }
-            self.recorded_applied_up_to
-                .insert(node.id, node.last_applied);
 
             if node.role == Role::Leader {
                 // 1. Election Safety: at most one leader per term
@@ -109,27 +180,73 @@ impl InvariantTracker {
                     self.leaders_by_term.insert(node.current_term, node.id);
                 }
 
-                // 2. Leader Append-Only
+                // 2. Leader Append-Only (allowing monotonic committed prefix compaction)
                 let key = (node.current_term, node.id);
-                if let Some(prev_log) = self.leader_logs.get(&key) {
-                    if node.log.len() < prev_log.len() || node.log[..prev_log.len()] != prev_log[..]
-                    {
+                if let Some((_, prev_floor)) = self
+                    .leader_snapshot_floor
+                    .iter_mut()
+                    .find(|(k, _)| *k == key)
+                {
+                    if node.snapshot_last_index < *prev_floor {
                         self.audit.leader_append_only = false;
                         self.audit.violations.push(format!(
-                            "tick {tick}: leader {} modified or truncated its own log in term {}",
+                            "tick {tick}: leader {} regressed snapshot floor in term {}",
                             node.id, node.current_term
                         ));
                     }
+                    *prev_floor = node.snapshot_last_index;
+                } else {
+                    self.leader_snapshot_floor
+                        .push((key, node.snapshot_last_index));
                 }
-                self.leader_logs.insert(key, node.log.clone());
 
-                // 4. Leader Completeness: all committed entries from earlier terms exist in leader's log
+                let prev_entries = self.leader_logs.entry(key).or_default();
+                for prev_entry in prev_entries.iter() {
+                    if prev_entry.index > node.snapshot_last_index {
+                        let matches = node
+                            .entry_at(prev_entry.index)
+                            .is_some_and(|e| e == prev_entry);
+                        if !matches {
+                            self.audit.leader_append_only = false;
+                            self.audit.violations.push(format!(
+                                "tick {tick}: leader {} modified or truncated entry {} in term {}",
+                                node.id, prev_entry.index, node.current_term
+                            ));
+                            break;
+                        }
+                    }
+                }
+                for entry in &node.log {
+                    match prev_entries.binary_search_by_key(&entry.index, |e| e.index) {
+                        Ok(pos) => {
+                            if prev_entries.get(pos).is_some_and(|prev| prev != entry) {
+                                self.audit.leader_append_only = false;
+                                self.audit.violations.push(format!(
+                                    "tick {tick}: leader {} overwrote entry {} in term {}",
+                                    node.id, entry.index, node.current_term
+                                ));
+                            }
+                        }
+                        Err(pos) => prev_entries.insert(pos, entry.clone()),
+                    }
+                }
+
+                // 4. Leader Completeness: all committed entries from earlier terms exist in leader's log or verified snapshot prefix
                 for (&idx, committed) in &self.committed_entries {
                     if committed.term < node.current_term {
-                        let matches = usize::try_from(idx - 1)
-                            .ok()
-                            .and_then(|p| node.log.get(p))
-                            .is_some_and(|e| e == committed);
+                        let matches = match idx.cmp(&node.snapshot_last_index) {
+                            std::cmp::Ordering::Greater => {
+                                node.entry_at(idx).is_some_and(|e| e == committed)
+                            }
+                            std::cmp::Ordering::Equal => node.snapshot_last_term == committed.term,
+                            std::cmp::Ordering::Less => {
+                                // Snapshot floor itself is audited against committed_entries above.
+                                node.snapshot_last_index > 0
+                                    && self
+                                        .committed_entries
+                                        .contains_key(&node.snapshot_last_index)
+                            }
+                        };
                         if !matches {
                             self.audit.leader_completeness = false;
                             self.audit.violations.push(format!(
@@ -142,7 +259,7 @@ impl InvariantTracker {
             }
         }
 
-        // 3. Log Matching across all pairs of live nodes
+        // 3. Log Matching across all pairs of live nodes (compaction-aware)
         for i in 0..nodes.len() {
             if nodes[i].crashed {
                 continue;
@@ -151,24 +268,51 @@ impl InvariantTracker {
                 if nodes[j].crashed {
                     continue;
                 }
-                let common = nodes[i].log.len().min(nodes[j].log.len());
+                let a_node = &nodes[i];
+                let b_node = &nodes[j];
                 let mut mismatch_found = false;
-                for k in 0..common {
-                    let a = &nodes[i].log[k];
-                    let b = &nodes[j].log[k];
-                    if a.term == b.term {
-                        if mismatch_found || a != b {
-                            self.audit.log_matching = false;
-                            self.audit.violations.push(format!(
-                                "tick {tick}: log matching violated between {} and {} at index {}",
-                                nodes[i].id,
-                                nodes[j].id,
-                                k + 1
-                            ));
-                            break;
-                        }
-                    } else {
+
+                if a_node.snapshot_last_index > 0 && b_node.snapshot_last_index > 0 {
+                    if a_node.snapshot_last_index == b_node.snapshot_last_index
+                        && a_node.snapshot_last_term != b_node.snapshot_last_term
+                    {
                         mismatch_found = true;
+                    }
+                } else if a_node.snapshot_last_index > 0 {
+                    if let Some(t) = b_node.term_at(a_node.snapshot_last_index) {
+                        if t != a_node.snapshot_last_term {
+                            mismatch_found = true;
+                        }
+                    }
+                } else if b_node.snapshot_last_index > 0 {
+                    if let Some(t) = a_node.term_at(b_node.snapshot_last_index) {
+                        if t != b_node.snapshot_last_term {
+                            mismatch_found = true;
+                        }
+                    }
+                }
+
+                let start_idx = a_node
+                    .snapshot_last_index
+                    .max(b_node.snapshot_last_index)
+                    .saturating_add(1);
+                let end_idx = a_node.last_log_index().min(b_node.last_log_index());
+                if start_idx <= end_idx {
+                    for idx in start_idx..=end_idx {
+                        if let (Some(a), Some(b)) = (a_node.entry_at(idx), b_node.entry_at(idx)) {
+                            if a.term == b.term {
+                                if mismatch_found || a != b {
+                                    self.audit.log_matching = false;
+                                    self.audit.violations.push(format!(
+                                        "tick {tick}: log matching violated between {} and {} at index {idx}",
+                                        a_node.id, b_node.id
+                                    ));
+                                    break;
+                                }
+                            } else {
+                                mismatch_found = true;
+                            }
+                        }
                     }
                 }
             }
@@ -267,6 +411,8 @@ fn run_simulation_mode(
 
     let mut leader_elections: u32 = 0;
     let mut leader_disruptions: u32 = 0;
+    let mut snapshots_taken: u32 = 0;
+    let mut snapshots_installed: u32 = 0;
     let mut election_attempts: Vec<(NodeId, u64, bool)> = Vec::new();
     let mut won_terms: BTreeSet<(NodeId, u64)> = BTreeSet::new();
 
@@ -316,6 +462,28 @@ fn run_simulation_mode(
                     }
                     EventAction::DropInFlightMsg { msg_id } => {
                         net.drop_message(*msg_id);
+                    }
+                    EventAction::TriggerSnapshot { node } => {
+                        if let Some(n) = nodes.get_mut(usize::from(node.0)) {
+                            let _ = n.compact_to_applied(&mut effects);
+                        }
+                    }
+                    EventAction::SetSnapshotChunkFault {
+                        from,
+                        to,
+                        drop_chunk,
+                        reorder_delay_ticks,
+                        duplicate_chunk,
+                    } => {
+                        net.set_snapshot_chunk_fault(
+                            *from,
+                            *to,
+                            SnapshotChunkFaultRule {
+                                drop_chunk: *drop_chunk,
+                                reorder_delay_ticks: *reorder_delay_ticks,
+                                duplicate_chunk: *duplicate_chunk,
+                            },
+                        );
                     }
                     EventAction::StartConfigChange { new_voters } => {
                         if let Some(leader) = pick_active_leader(&mut nodes) {
@@ -574,6 +742,52 @@ fn run_simulation_mode(
                         }
                     }
                 }
+                NodeEffect::EntriesCommitted { entries, .. } => {
+                    if stop_at_detail_tick.is_none() {
+                        for entry in &entries {
+                            tracker.record_committed_entry(tick, entry);
+                        }
+                    }
+                }
+                NodeEffect::EntryApplied { node, entry } => {
+                    if stop_at_detail_tick.is_none() {
+                        tracker.record_applied_entry(tick, node, &entry);
+                    }
+                }
+                NodeEffect::SnapshotTaken {
+                    node,
+                    last_included_index,
+                    last_included_term,
+                    snapshot_kv,
+                } => {
+                    snapshots_taken = snapshots_taken.saturating_add(1);
+                    if stop_at_detail_tick.is_none() {
+                        tracker.verify_snapshot_state(
+                            tick,
+                            node,
+                            last_included_index,
+                            last_included_term,
+                            &snapshot_kv,
+                        );
+                    }
+                }
+                NodeEffect::SnapshotInstalled {
+                    node,
+                    last_included_index,
+                    last_included_term,
+                    snapshot_kv,
+                } => {
+                    snapshots_installed = snapshots_installed.saturating_add(1);
+                    if stop_at_detail_tick.is_none() {
+                        tracker.verify_snapshot_state(
+                            tick,
+                            node,
+                            last_included_index,
+                            last_included_term,
+                            &snapshot_kv,
+                        );
+                    }
+                }
             }
         }
 
@@ -633,7 +847,20 @@ fn run_simulation_mode(
     let mut dropped_by_loss_rate = 0u64;
     let mut dropped_by_user = 0u64;
     let mut dropped_node_crashed = 0u64;
+    let mut snapshot_chunks_sent = 0u64;
+    let mut snapshot_chunks_dropped = 0u64;
+    let mut snapshot_chunks_reordered = 0u64;
+    let mut snapshot_chunks_duplicated = 0u64;
     for m in &messages {
+        if m.kind == "InstallSnapshot" {
+            snapshot_chunks_sent += 1;
+        }
+        if m.reordered {
+            snapshot_chunks_reordered += 1;
+        }
+        if m.duplicated {
+            snapshot_chunks_duplicated += 1;
+        }
         match m.status {
             MsgStatus::Delivered => delivered_messages += 1,
             MsgStatus::DroppedByLink => dropped_by_link += 1,
@@ -641,6 +868,7 @@ fn run_simulation_mode(
             MsgStatus::DroppedByLossRate => dropped_by_loss_rate += 1,
             MsgStatus::DroppedByUser => dropped_by_user += 1,
             MsgStatus::DroppedNodeCrashed => dropped_node_crashed += 1,
+            MsgStatus::DroppedByChunkFault => snapshot_chunks_dropped += 1,
             MsgStatus::InFlight => {}
         }
     }
@@ -658,6 +886,12 @@ fn run_simulation_mode(
         dropped_by_loss_rate,
         dropped_by_user,
         dropped_node_crashed,
+        snapshots_taken,
+        snapshots_installed,
+        snapshot_chunks_sent,
+        snapshot_chunks_dropped,
+        snapshot_chunks_reordered,
+        snapshot_chunks_duplicated,
     };
 
     let trace_sha256 =
@@ -773,6 +1007,24 @@ fn compute_canonical_trace_hash(
             Some(ClientOutput::CasOk(b)) => {
                 h.update_u8(4);
                 h.update_u8(u8::from(*b));
+            }
+        }
+    }
+
+    if spec.uses_v2_features() {
+        h.update_str("v2");
+        h.update_u64(spec.flags.snapshot_threshold);
+        h.update_u64(spec.flags.snapshot_chunk_entries);
+        h.update_u64(u64::from(metrics.snapshots_taken));
+        h.update_u64(u64::from(metrics.snapshots_installed));
+        h.update_u64(metrics.snapshot_chunks_sent);
+        h.update_u64(metrics.snapshot_chunks_dropped);
+        h.update_u64(metrics.snapshot_chunks_reordered);
+        h.update_u64(metrics.snapshot_chunks_duplicated);
+        for t in ticks {
+            for n in &t.nodes {
+                h.update_u64(n.snapshot_last_index);
+                h.update_u64(n.snapshot_last_term);
             }
         }
     }

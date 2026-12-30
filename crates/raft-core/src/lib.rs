@@ -25,8 +25,9 @@ pub use model::{
     Command, EventAction, LinkMatrixCell, LinkState, LogEntry, MessageTrace, MsgStatus, NodeDetail,
     NodeId, NodeSummary, RaftFlags, ReadMode, Role, RpcPayload, SafetyAudit, ScenarioSpec,
     ScheduledEvent, SimMetrics, SimulationResult, TickDetail, TickSummary, MAX_CLOCK_RATE_MILLI,
-    MAX_DELAY_TICKS, MAX_EVENTS, MAX_JITTER_TICKS, MAX_KEY_LEN, MAX_LOG_LEN, MAX_SAFE_I64,
-    MAX_SAFE_U64, MAX_TICKS, MAX_TIMER_TICKS, MIN_SAFE_I64,
+    MAX_DELAY_TICKS, MAX_EVENTS, MAX_JITTER_TICKS, MAX_KEY_LEN, MAX_LOGICAL_LOG_INDEX, MAX_LOG_LEN,
+    MAX_SAFE_I64, MAX_SAFE_U64, MAX_SNAPSHOT_CHUNKS, MAX_SNAPSHOT_CHUNK_ENTRIES,
+    MAX_SNAPSHOT_THRESHOLD, MAX_TICKS, MAX_TIMER_TICKS, MIN_SAFE_I64,
 };
 pub use presets::{
     all_presets, compute_counterfactuals, preset_spec, CounterfactualSummary, PresetMetadata,

@@ -4,10 +4,58 @@
 
 use crate::model::{
     ClusterConfig, Command, LogEntry, NodeDetail, NodeId, NodeSummary, RaftFlags, ReadMode, Role,
-    RpcPayload, MAX_LOG_LEN,
+    RpcPayload, MAX_LOGICAL_LOG_INDEX, MAX_LOG_LEN, MAX_SNAPSHOT_CHUNKS,
 };
 use crate::rng::SplitMix64;
+use crate::sha256::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn full_mask(total_chunks: u32) -> u64 {
+    if total_chunks == 0 {
+        0
+    } else if total_chunks >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << total_chunks) - 1
+    }
+}
+
+/// Computes a deterministic canonical SHA-256 digest over a snapshot boundary, KV map, and config.
+pub fn canonical_snapshot_digest(
+    last_included_index: u64,
+    last_included_term: u64,
+    kv: &BTreeMap<String, i64>,
+    config: &ClusterConfig,
+) -> String {
+    let mut h = Sha256::new();
+    h.update_str("raft-snapshot-v1");
+    h.update_u64(last_included_index);
+    h.update_u64(last_included_term);
+    h.update_u64(u64::try_from(kv.len()).unwrap_or(u64::MAX));
+    for (k, &v) in kv {
+        h.update_str(k);
+        h.update_i64(v);
+    }
+    h.update_u64(u64::try_from(config.c_old.len()).unwrap_or(u64::MAX));
+    for &id in &config.c_old {
+        h.update_u8(id.0);
+    }
+    match &config.c_new {
+        None => h.update_u8(0),
+        Some(new_set) => {
+            h.update_u8(1);
+            h.update_u64(u64::try_from(new_set.len()).unwrap_or(u64::MAX));
+            for &id in new_set {
+                h.update_u8(id.0);
+            }
+        }
+    }
+    h.update_u64(u64::try_from(config.learners.len()).unwrap_or(u64::MAX));
+    for &id in &config.learners {
+        h.update_u8(id.0);
+    }
+    h.finalize_hex()
+}
 
 /// Outbound RPC emitted by a Raft node for dispatch through `NetworkMatrix`.
 #[derive(Debug, Clone)]
@@ -53,6 +101,59 @@ pub enum NodeEffect {
     ClientReadAbortedLeaseExpired {
         op_id: u64,
     },
+    EntriesCommitted {
+        node: NodeId,
+        entries: Vec<LogEntry>,
+    },
+    EntryApplied {
+        node: NodeId,
+        entry: LogEntry,
+    },
+    SnapshotTaken {
+        node: NodeId,
+        last_included_index: u64,
+        last_included_term: u64,
+        snapshot_kv: BTreeMap<String, i64>,
+    },
+    SnapshotInstalled {
+        node: NodeId,
+        last_included_index: u64,
+        last_included_term: u64,
+        snapshot_kv: BTreeMap<String, i64>,
+    },
+}
+
+/// Leader-side tracking for an active chunked `InstallSnapshot` transfer to a single peer.
+#[derive(Debug, Clone)]
+struct SnapshotTransferState {
+    last_included_index: u64,
+    last_included_term: u64,
+    total_chunks: u32,
+    acked_mask: u64,
+}
+
+/// Follower-side volatile staging buffer for incoming `InstallSnapshot` chunks.
+#[derive(Debug, Clone)]
+struct IncomingSnapshot {
+    last_included_index: u64,
+    last_included_term: u64,
+    total_chunks: u32,
+    snapshot_config: ClusterConfig,
+    snapshot_digest: String,
+    chunks: Vec<(u32, Vec<(String, i64)>)>,
+    received_mask: u64,
+}
+
+impl IncomingSnapshot {
+    fn next_expected_offset(&self) -> u32 {
+        for idx in 0..self.total_chunks {
+            let bit = 1u64.checked_shl(idx).unwrap_or(0);
+            if (self.received_mask & bit) == 0 {
+                return idx;
+            }
+        }
+        self.total_chunks
+    }
 }
 
 /// Queued `ReadIndex` client request awaiting quorum confirmation and `last_applied >= read_index`.
@@ -69,12 +170,16 @@ struct PendingRead {
 pub struct RaftNode {
     pub id: NodeId,
     total_nodes: u8,
-    initial_voters: Vec<NodeId>,
 
     // Persistent state (survives CrashNode / RestartNode)
     pub current_term: u64,
     pub voted_for: Option<NodeId>,
     pub log: Vec<LogEntry>,
+    pub snapshot_last_index: u64,
+    pub snapshot_last_term: u64,
+    pub snapshot_kv: BTreeMap<String, i64>,
+    pub snapshot_config: ClusterConfig,
+    snapshot_last_config_index: u64,
 
     // Volatile state (reset on CrashNode / RestartNode)
     pub role: Role,
@@ -109,6 +214,8 @@ pub struct RaftNode {
     acked_read_ctx: BTreeMap<NodeId, u64>,
     pending_reads: Vec<PendingRead>,
     pending_writes: BTreeMap<u64, u64>, // log_index -> client_op_id
+    snapshot_transfers: Vec<(NodeId, SnapshotTransferState)>,
+    incoming_snapshot: Option<IncomingSnapshot>,
 }
 
 impl RaftNode {
@@ -124,10 +231,14 @@ impl RaftNode {
         let mut node = Self {
             id,
             total_nodes,
-            initial_voters: initial_voters.to_vec(),
             current_term: 0,
             voted_for: None,
             log: Vec::new(),
+            snapshot_last_index: 0,
+            snapshot_last_term: 0,
+            snapshot_kv: BTreeMap::new(),
+            snapshot_config: config.clone(),
+            snapshot_last_config_index: 0,
             role: Role::Follower,
             leader_id: None,
             commit_index: 0,
@@ -154,30 +265,52 @@ impl RaftNode {
             acked_read_ctx: BTreeMap::new(),
             pending_reads: Vec::new(),
             pending_writes: BTreeMap::new(),
+            snapshot_transfers: Vec::new(),
+            incoming_snapshot: None,
         };
         node.reset_election_timer(flags, rng);
         node
     }
 
-    /// Returns the index of the last entry in `self.log` (or `0` if empty).
+    /// Returns the index of the last entry in `self.log` (or `snapshot_last_index` if empty).
     pub fn last_log_index(&self) -> u64 {
-        self.log.last().map_or(0, |e| e.index)
+        self.log
+            .last()
+            .map_or(self.snapshot_last_index, |e| e.index)
     }
 
-    /// Returns the term of the last entry in `self.log` (or `0` if empty).
+    /// Returns the term of the last entry in `self.log` (or `snapshot_last_term` if empty).
     pub fn last_log_term(&self) -> u64 {
-        self.log.last().map_or(0, |e| e.term)
+        self.log.last().map_or(self.snapshot_last_term, |e| e.term)
     }
 
-    /// Returns the term at 1-indexed `index` (`0` for sentinel index 0, `None` if out of bounds).
+    fn can_append_log(&self) -> bool {
+        self.log.len() < MAX_LOG_LEN && self.last_log_index() < MAX_LOGICAL_LOG_INDEX
+    }
+
+    /// Returns a reference to the uncompacted entry at logical 1-based `index`, if present.
+    #[deny(clippy::indexing_slicing)]
+    pub fn entry_at(&self, index: u64) -> Option<&LogEntry> {
+        let first_idx = self.snapshot_last_index.checked_add(1)?;
+        let rel = index.checked_sub(first_idx)?;
+        let pos = usize::try_from(rel).ok()?;
+        self.log.get(pos)
+    }
+
+    /// Returns the term at 1-indexed `index` (`0` for sentinel index 0, `snapshot_last_term` at
+    /// the snapshot boundary, `None` if compacted prior to the boundary or out of bounds).
+    #[deny(clippy::indexing_slicing)]
     pub fn term_at(&self, index: u64) -> Option<u64> {
         if index == 0 {
             return Some(0);
         }
-        usize::try_from(index - 1)
-            .ok()
-            .and_then(|i| self.log.get(i))
-            .map(|e| e.term)
+        if index == self.snapshot_last_index {
+            return Some(self.snapshot_last_term);
+        }
+        if index < self.snapshot_last_index {
+            return None;
+        }
+        self.entry_at(index).map(|e| e.term)
     }
 
     /// Returns true if `(cand_term, cand_idx)` is at least as up-to-date as `self.log`.
@@ -229,7 +362,7 @@ impl RaftNode {
                 _ => {}
             }
         }
-        self.config = ClusterConfig::simple(self.initial_voters.iter().copied(), self.total_nodes);
+        self.config = self.snapshot_config.clone();
     }
 
     fn last_config_log_index(&self) -> u64 {
@@ -238,10 +371,10 @@ impl RaftNode {
                 entry.command,
                 Command::ConfigJoint { .. } | Command::ConfigFinal { .. }
             ) {
-                return entry.index;
+                return entry.index.max(self.snapshot_last_config_index);
             }
         }
-        0
+        self.snapshot_last_config_index
     }
 
     fn abort_pending_leader_ops(&mut self, effects: &mut Vec<NodeEffect>) {
@@ -276,6 +409,8 @@ impl RaftNode {
         self.pre_votes.clear();
         self.votes_received.clear();
         self.lease_until_local = 0;
+        self.snapshot_transfers.clear();
+        self.incoming_snapshot = None;
         if was_leader {
             self.abort_pending_leader_ops(effects);
         }
@@ -283,7 +418,7 @@ impl RaftNode {
     }
 
     /// Simulates an abrupt node crash: drops volatile state while preserving persistent
-    /// `{current_term, voted_for, log}`.
+    /// `{current_term, voted_for, log, snapshot_*}`.
     pub fn crash(&mut self, effects: &mut Vec<NodeEffect>) {
         if self.crashed {
             return;
@@ -306,9 +441,11 @@ impl RaftNode {
         self.acked_read_ctx.clear();
         self.lease_until_local = 0;
         self.last_leader_contact_milli = None;
+        self.snapshot_transfers.clear();
+        self.incoming_snapshot = None;
     }
 
-    /// Restarts a previously crashed node, restoring volatile config from persistent log.
+    /// Restarts a previously crashed node, restoring persistent snapshot state and config.
     pub fn restart(&mut self, flags: &RaftFlags, rng: &mut SplitMix64) {
         if !self.crashed {
             return;
@@ -316,12 +453,63 @@ impl RaftNode {
         self.crashed = false;
         self.role = Role::Follower;
         self.leader_id = None;
-        self.commit_index = 0;
-        self.last_applied = 0;
-        self.kv_store.clear();
+        self.commit_index = self.snapshot_last_index;
+        self.last_applied = self.snapshot_last_index;
+        self.kv_store = self.snapshot_kv.clone();
         self.last_leader_contact_milli = None;
+        self.snapshot_transfers.clear();
+        self.incoming_snapshot = None;
         self.recompute_config_from_log();
         self.reset_election_timer(flags, rng);
+    }
+
+    /// Compacts all applied log entries up through `self.last_applied` into persistent snapshot state.
+    pub fn compact_to_applied(&mut self, effects: &mut Vec<NodeEffect>) -> bool {
+        if self.crashed || self.last_applied <= self.snapshot_last_index {
+            return false;
+        }
+        let target_idx = self.last_applied;
+        let Some(target_term) = self.term_at(target_idx) else {
+            return false;
+        };
+        let mut latest_cfg_idx = self.snapshot_last_config_index;
+        let mut latest_cfg = self.snapshot_config.clone();
+        for entry in &self.log {
+            if entry.index > target_idx {
+                break;
+            }
+            match &entry.command {
+                Command::ConfigJoint { c_old, c_new } => {
+                    latest_cfg_idx = entry.index;
+                    latest_cfg = ClusterConfig::joint(
+                        c_old.iter().copied().collect(),
+                        c_new.iter().copied().collect(),
+                        self.total_nodes,
+                    );
+                }
+                Command::ConfigFinal { voters } => {
+                    latest_cfg_idx = entry.index;
+                    latest_cfg = ClusterConfig::simple(voters.iter().copied(), self.total_nodes);
+                }
+                _ => {}
+            }
+        }
+        self.snapshot_last_index = target_idx;
+        self.snapshot_last_term = target_term;
+        self.snapshot_kv = self.kv_store.clone();
+        self.snapshot_config = latest_cfg;
+        self.snapshot_last_config_index = latest_cfg_idx;
+        self.log.retain(|e| e.index > target_idx);
+        self.snapshot_transfers
+            .retain(|(_, tr)| tr.last_included_index >= target_idx);
+
+        effects.push(NodeEffect::SnapshotTaken {
+            node: self.id,
+            last_included_index: target_idx,
+            last_included_term: target_term,
+            snapshot_kv: self.snapshot_kv.clone(),
+        });
+        true
     }
 
     /// Advances this node's monotonic local clock by `clock_rate_milli` and processes timers.
@@ -371,7 +559,7 @@ impl RaftNode {
                         .local_clock_milli
                         .saturating_add(flags.heartbeat_interval.saturating_mul(1_000));
                     let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
-                    self.broadcast_append_entries(active_ctx, outbox);
+                    self.broadcast_append_entries(flags, active_ctx, outbox);
                 }
             }
             Role::Follower | Role::PreCandidate | Role::Candidate => {
@@ -491,13 +679,15 @@ impl RaftNode {
         self.peer_acked_send_milli.clear();
         self.pending_reads.clear();
         self.pending_writes.clear();
+        self.snapshot_transfers.clear();
+        self.incoming_snapshot = None;
 
         self.current_term_first_index = self.last_log_index().saturating_add(1);
         // Ongaro §4.3 & §8: Always append a NoOp when enabled OR when an uncommitted config
         // transition exists so joint consensus cannot stall waiting for a current-term commit.
         let needs_config_noop = self.last_config_log_index() > self.commit_index;
-        if (flags.append_noop_on_election || needs_config_noop) && self.log.len() < MAX_LOG_LEN {
-            let idx = self.last_log_index() + 1;
+        if (flags.append_noop_on_election || needs_config_noop) && self.can_append_log() {
+            let idx = self.last_log_index().saturating_add(1);
             self.log.push(LogEntry {
                 index: idx,
                 term: self.current_term,
@@ -509,7 +699,7 @@ impl RaftNode {
         // automatically propose C_new immediately.
         self.maybe_propose_config_final();
 
-        let next_idx = self.last_log_index() + 1;
+        let next_idx = self.last_log_index().saturating_add(1);
         self.next_index.clear();
         self.match_index.clear();
         for member in self.config.all_members() {
@@ -530,11 +720,11 @@ impl RaftNode {
 
         // Commit immediately in single-voter configurations without waiting for learner replies.
         self.advance_leader_commit_index(flags, rng, outbox, effects);
-        self.broadcast_append_entries(None, outbox);
+        self.broadcast_append_entries(flags, None, outbox);
     }
 
     fn init_missing_peer_indices(&mut self) {
-        let next_idx = self.last_log_index() + 1;
+        let next_idx = self.last_log_index().saturating_add(1);
         for member in self.config.all_members() {
             if member == self.id {
                 continue;
@@ -544,7 +734,12 @@ impl RaftNode {
         }
     }
 
-    fn broadcast_append_entries(&mut self, read_ctx: Option<u64>, outbox: &mut Vec<OutboundRpc>) {
+    fn broadcast_append_entries(
+        &mut self,
+        flags: &RaftFlags,
+        read_ctx: Option<u64>,
+        outbox: &mut Vec<OutboundRpc>,
+    ) {
         if self.role != Role::Leader {
             return;
         }
@@ -556,10 +751,21 @@ impl RaftNode {
             .filter(|&m| m != self.id)
             .collect();
         for peer in members {
-            self.send_append_entries_to(peer, read_ctx, outbox);
+            let next_idx = self
+                .next_index
+                .get(&peer)
+                .copied()
+                .unwrap_or_else(|| self.last_log_index().saturating_add(1))
+                .max(1);
+            if self.snapshot_last_index > 0 && next_idx <= self.snapshot_last_index {
+                self.send_install_snapshot_to(peer, flags, outbox);
+            } else {
+                self.send_append_entries_to(peer, read_ctx, outbox);
+            }
         }
     }
 
+    #[deny(clippy::indexing_slicing)]
     fn send_append_entries_to(
         &self,
         peer: NodeId,
@@ -570,15 +776,19 @@ impl RaftNode {
             .next_index
             .get(&peer)
             .copied()
-            .unwrap_or(self.last_log_index() + 1)
+            .unwrap_or_else(|| self.last_log_index().saturating_add(1))
             .max(1);
-        let prev_log_index = next_idx - 1;
+        let prev_log_index = next_idx.saturating_sub(1);
         let prev_log_term = self.term_at(prev_log_index).unwrap_or(0);
-        let start = usize::try_from(prev_log_index).unwrap_or(self.log.len());
-        let entries = if start < self.log.len() {
-            self.log[start..].to_vec()
-        } else {
-            Vec::new()
+        let entries = match prev_log_index.checked_sub(self.snapshot_last_index) {
+            Some(rel_start) => match usize::try_from(rel_start) {
+                Ok(start) => self
+                    .log
+                    .get(start..)
+                    .map_or_else(Vec::new, |slice| slice.to_vec()),
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
         };
         outbox.push(OutboundRpc {
             from: self.id,
@@ -596,6 +806,124 @@ impl RaftNode {
         });
     }
 
+    #[deny(clippy::indexing_slicing)]
+    fn send_install_snapshot_to(
+        &mut self,
+        peer: NodeId,
+        flags: &RaftFlags,
+        outbox: &mut Vec<OutboundRpc>,
+    ) {
+        if self.snapshot_last_index == 0 {
+            return;
+        }
+        let kv_pairs: Vec<(String, i64)> = self
+            .snapshot_kv
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        let kv_len = kv_pairs.len() as u64;
+        let min_chunk_for_cap = kv_len.div_ceil(u64::from(MAX_SNAPSHOT_CHUNKS)).max(1);
+        let effective_chunk_size = flags.snapshot_chunk_entries.max(1).max(min_chunk_for_cap);
+        let total_chunks = if kv_pairs.is_empty() {
+            1u32
+        } else {
+            u32::try_from(kv_len.div_ceil(effective_chunk_size))
+                .unwrap_or(MAX_SNAPSHOT_CHUNKS)
+                .clamp(1, MAX_SNAPSHOT_CHUNKS)
+        };
+
+        let need_reset = self
+            .snapshot_transfers
+            .iter()
+            .find(|(p, _)| *p == peer)
+            .is_none_or(|(_, tr)| {
+                tr.last_included_index != self.snapshot_last_index
+                    || tr.last_included_term != self.snapshot_last_term
+                    || tr.total_chunks != total_chunks
+            });
+        if need_reset {
+            self.snapshot_transfers.retain(|(p, _)| *p != peer);
+            self.snapshot_transfers.push((
+                peer,
+                SnapshotTransferState {
+                    last_included_index: self.snapshot_last_index,
+                    last_included_term: self.snapshot_last_term,
+                    total_chunks,
+                    acked_mask: 0,
+                },
+            ));
+        }
+        let acked_mask = self
+            .snapshot_transfers
+            .iter()
+            .find(|(p, _)| *p == peer)
+            .map_or(0, |(_, tr)| tr.acked_mask);
+        let digest = canonical_snapshot_digest(
+            self.snapshot_last_index,
+            self.snapshot_last_term,
+            &self.snapshot_kv,
+            &self.snapshot_config,
+        );
+        let chunk_size_usize = usize::try_from(effective_chunk_size).unwrap_or(1);
+
+        let mut sent = 0usize;
+        for chunk_idx in 0..total_chunks {
+            let bit = 1u64.checked_shl(chunk_idx).unwrap_or(0);
+            if (acked_mask & bit) != 0 {
+                continue;
+            }
+            let start = (chunk_idx as usize).saturating_mul(chunk_size_usize);
+            let end = start.saturating_add(chunk_size_usize).min(kv_pairs.len());
+            let chunk_entries = kv_pairs
+                .get(start..end)
+                .map_or_else(Vec::new, |slice| slice.to_vec());
+            outbox.push(OutboundRpc {
+                from: self.id,
+                to: peer,
+                payload: RpcPayload::InstallSnapshotReq {
+                    term: self.current_term,
+                    leader_id: self.id,
+                    last_included_index: self.snapshot_last_index,
+                    last_included_term: self.snapshot_last_term,
+                    chunk_index: chunk_idx,
+                    total_chunks,
+                    entries: chunk_entries,
+                    snapshot_config: self.snapshot_config.clone(),
+                    snapshot_digest: digest.clone(),
+                    done: chunk_idx.saturating_add(1) == total_chunks,
+                },
+            });
+            sent += 1;
+            if sent >= 4 {
+                break;
+            }
+        }
+        if sent == 0 {
+            let last_idx = total_chunks.saturating_sub(1);
+            let start = (last_idx as usize).saturating_mul(chunk_size_usize);
+            let end = start.saturating_add(chunk_size_usize).min(kv_pairs.len());
+            let chunk_entries = kv_pairs
+                .get(start..end)
+                .map_or_else(Vec::new, |slice| slice.to_vec());
+            outbox.push(OutboundRpc {
+                from: self.id,
+                to: peer,
+                payload: RpcPayload::InstallSnapshotReq {
+                    term: self.current_term,
+                    leader_id: self.id,
+                    last_included_index: self.snapshot_last_index,
+                    last_included_term: self.snapshot_last_term,
+                    chunk_index: last_idx,
+                    total_chunks,
+                    entries: chunk_entries,
+                    snapshot_config: self.snapshot_config.clone(),
+                    snapshot_digest: digest,
+                    done: true,
+                },
+            });
+        }
+    }
+
     /// Handles a client write (`Put` or `Cas`). Returns `true` if appended to leader log.
     pub fn handle_client_write(
         &mut self,
@@ -606,10 +934,10 @@ impl RaftNode {
         outbox: &mut Vec<OutboundRpc>,
         effects: &mut Vec<NodeEffect>,
     ) -> bool {
-        if self.crashed || self.role != Role::Leader || self.log.len() >= MAX_LOG_LEN {
+        if self.crashed || self.role != Role::Leader || !self.can_append_log() {
             return false;
         }
-        let idx = self.last_log_index() + 1;
+        let idx = self.last_log_index().saturating_add(1);
         self.log.push(LogEntry {
             index: idx,
             term: self.current_term,
@@ -618,7 +946,7 @@ impl RaftNode {
         self.pending_writes.insert(idx, op_id);
         self.advance_leader_commit_index(flags, rng, outbox, effects);
         let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
-        self.broadcast_append_entries(active_ctx, outbox);
+        self.broadcast_append_entries(flags, active_ctx, outbox);
         true
     }
 
@@ -662,7 +990,7 @@ impl RaftNode {
                     read_index,
                     read_ctx: ctx,
                 });
-                self.broadcast_append_entries(Some(ctx), outbox);
+                self.broadcast_append_entries(flags, Some(ctx), outbox);
                 self.try_resolve_pending_reads(effects);
                 true
             }
@@ -678,7 +1006,7 @@ impl RaftNode {
         outbox: &mut Vec<OutboundRpc>,
         effects: &mut Vec<NodeEffect>,
     ) -> bool {
-        if self.crashed || self.role != Role::Leader || self.log.len() >= MAX_LOG_LEN {
+        if self.crashed || self.role != Role::Leader || !self.can_append_log() {
             return false;
         }
         // Reject overlapping config changes or before a current-term entry commits.
@@ -697,7 +1025,7 @@ impl RaftNode {
             return false;
         }
         let c_new_vec: Vec<NodeId> = c_new_set.iter().copied().collect();
-        let idx = self.last_log_index() + 1;
+        let idx = self.last_log_index().saturating_add(1);
         self.log.push(LogEntry {
             index: idx,
             term: self.current_term,
@@ -710,12 +1038,12 @@ impl RaftNode {
         self.init_missing_peer_indices();
         self.advance_leader_commit_index(flags, rng, outbox, effects);
         let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
-        self.broadcast_append_entries(active_ctx, outbox);
+        self.broadcast_append_entries(flags, active_ctx, outbox);
         true
     }
 
     fn maybe_propose_config_final(&mut self) -> bool {
-        if self.role != Role::Leader || !self.config.is_joint() || self.log.len() >= MAX_LOG_LEN {
+        if self.role != Role::Leader || !self.config.is_joint() || !self.can_append_log() {
             return false;
         }
         let last_cfg_idx = self.last_config_log_index();
@@ -726,7 +1054,7 @@ impl RaftNode {
             Some(s) => s.iter().copied().collect(),
             None => return false,
         };
-        let idx = self.last_log_index() + 1;
+        let idx = self.last_log_index().saturating_add(1);
         self.log.push(LogEntry {
             index: idx,
             term: self.current_term,
@@ -897,6 +1225,97 @@ impl RaftNode {
                 self.leader_id = Some(leader_id);
                 self.last_leader_contact_milli = Some(self.local_clock_milli);
 
+                // Partial-overlap guard for AppendEntries whose prev_log_index falls inside our snapshot.
+                if prev_log_index < self.snapshot_last_index {
+                    let mut overlap_ok = true;
+                    for entry in &entries {
+                        if entry.index == self.snapshot_last_index
+                            && entry.term != self.snapshot_last_term
+                        {
+                            overlap_ok = false;
+                            break;
+                        }
+                    }
+                    if !overlap_ok {
+                        outbox.push(OutboundRpc {
+                            from: self.id,
+                            to: from,
+                            payload: RpcPayload::AppendEntriesResp {
+                                term: self.current_term,
+                                success: false,
+                                match_index: 0,
+                                conflict_term: 0,
+                                conflict_index: self.snapshot_last_index.saturating_add(1),
+                                send_local_milli,
+                                read_ctx,
+                            },
+                        });
+                        return;
+                    }
+                    let mut config_changed = false;
+                    for entry in &entries {
+                        if entry.index <= self.snapshot_last_index {
+                            continue;
+                        }
+                        let Some(rel) = entry
+                            .index
+                            .checked_sub(self.snapshot_last_index.saturating_add(1))
+                        else {
+                            continue;
+                        };
+                        let Ok(pos) = usize::try_from(rel) else {
+                            break;
+                        };
+                        if let Some(existing) = self.log.get(pos) {
+                            if existing.term != entry.term {
+                                self.log.truncate(pos);
+                                config_changed = true;
+                                if self.can_append_log() {
+                                    self.log.push(entry.clone());
+                                }
+                            }
+                        } else if pos == self.log.len() && self.can_append_log() {
+                            if matches!(
+                                entry.command,
+                                Command::ConfigJoint { .. } | Command::ConfigFinal { .. }
+                            ) {
+                                config_changed = true;
+                            }
+                            self.log.push(entry.clone());
+                        }
+                    }
+                    if config_changed {
+                        self.recompute_config_from_log();
+                    }
+                    let last_new_index = prev_log_index
+                        .saturating_add(entries.len() as u64)
+                        .min(self.last_log_index());
+                    let match_idx = self.snapshot_last_index.max(last_new_index);
+                    if leader_commit > self.commit_index {
+                        let old_commit = self.commit_index;
+                        let new_commit = leader_commit.min(match_idx);
+                        if new_commit > old_commit {
+                            self.commit_index = new_commit;
+                            self.emit_committed_entries(old_commit, new_commit, effects);
+                            self.apply_committed_entries(flags, effects);
+                        }
+                    }
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::AppendEntriesResp {
+                            term: self.current_term,
+                            success: true,
+                            match_index: match_idx,
+                            conflict_term: 0,
+                            conflict_index: 0,
+                            send_local_milli,
+                            read_ctx,
+                        },
+                    });
+                    return;
+                }
+
                 // Check prev_log consistency (Fig. 2 Receiver #2 & §5.3 fast backtracking)
                 match self.term_at(prev_log_index) {
                     None => {
@@ -908,7 +1327,7 @@ impl RaftNode {
                                 success: false,
                                 match_index: 0,
                                 conflict_term: 0,
-                                conflict_index: self.last_log_index() + 1,
+                                conflict_index: self.last_log_index().saturating_add(1),
                                 send_local_milli,
                                 read_ctx,
                             },
@@ -916,9 +1335,10 @@ impl RaftNode {
                         return;
                     }
                     Some(existing_term) if existing_term != prev_log_term => {
-                        // Find first index in our log with `existing_term`
+                        // Find first index in our uncompacted log with `existing_term`
+                        let min_log_idx = self.snapshot_last_index.saturating_add(1);
                         let mut conflict_index = prev_log_index;
-                        while conflict_index > 1
+                        while conflict_index > min_log_idx
                             && self.term_at(conflict_index - 1) == Some(existing_term)
                         {
                             conflict_index -= 1;
@@ -944,19 +1364,27 @@ impl RaftNode {
                 // Ongaro Fig. 2 Receiver #3–#4: Never truncate matching suffix from delayed prefix RPC.
                 let mut config_changed = false;
                 for entry in &entries {
-                    let pos = match usize::try_from(entry.index.saturating_sub(1)) {
-                        Ok(p) => p,
-                        Err(_) => break,
+                    if entry.index <= self.snapshot_last_index {
+                        continue;
+                    }
+                    let Some(rel) = entry
+                        .index
+                        .checked_sub(self.snapshot_last_index.saturating_add(1))
+                    else {
+                        continue;
+                    };
+                    let Ok(pos) = usize::try_from(rel) else {
+                        break;
                     };
                     if let Some(existing) = self.log.get(pos) {
                         if existing.term != entry.term {
                             self.log.truncate(pos);
                             config_changed = true;
-                            if self.log.len() < MAX_LOG_LEN {
+                            if self.can_append_log() {
                                 self.log.push(entry.clone());
                             }
                         }
-                    } else if self.log.len() < MAX_LOG_LEN {
+                    } else if pos == self.log.len() && self.can_append_log() {
                         if matches!(
                             entry.command,
                             Command::ConfigJoint { .. } | Command::ConfigFinal { .. }
@@ -970,10 +1398,17 @@ impl RaftNode {
                     self.recompute_config_from_log();
                 }
 
-                let last_new_index = prev_log_index.saturating_add(entries.len() as u64);
+                let last_new_index = prev_log_index
+                    .saturating_add(entries.len() as u64)
+                    .min(self.last_log_index());
                 if leader_commit > self.commit_index {
-                    self.commit_index = leader_commit.min(last_new_index);
-                    self.apply_committed_entries(effects);
+                    let old_commit = self.commit_index;
+                    let new_commit = leader_commit.min(last_new_index);
+                    if new_commit > old_commit {
+                        self.commit_index = new_commit;
+                        self.emit_committed_entries(old_commit, new_commit, effects);
+                        self.apply_committed_entries(flags, effects);
+                    }
                 }
 
                 outbox.push(OutboundRpc {
@@ -982,7 +1417,7 @@ impl RaftNode {
                     payload: RpcPayload::AppendEntriesResp {
                         term: self.current_term,
                         success: true,
-                        match_index: last_new_index,
+                        match_index: self.snapshot_last_index.max(last_new_index),
                         conflict_term: 0,
                         conflict_index: 0,
                         send_local_milli,
@@ -1055,6 +1490,293 @@ impl RaftNode {
 
                 self.try_resolve_pending_reads(effects);
             }
+            RpcPayload::InstallSnapshotReq {
+                term,
+                leader_id,
+                last_included_index,
+                last_included_term,
+                chunk_index,
+                total_chunks,
+                entries,
+                snapshot_config,
+                snapshot_digest,
+                done: _,
+            } => {
+                if term < self.current_term
+                    || total_chunks == 0
+                    || total_chunks > MAX_SNAPSHOT_CHUNKS
+                    || chunk_index >= total_chunks
+                    || last_included_index == 0
+                {
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::InstallSnapshotResp {
+                            term: self.current_term,
+                            last_included_index,
+                            chunk_index,
+                            accepted: false,
+                            next_expected_offset: 0,
+                            received_chunks_mask: 0,
+                            snapshot_complete: false,
+                        },
+                    });
+                    return;
+                }
+
+                if term > self.current_term || self.role != Role::Follower {
+                    self.step_down(term, flags, rng, effects);
+                } else {
+                    self.reset_election_timer(flags, rng);
+                }
+                self.leader_id = Some(leader_id);
+                self.last_leader_contact_milli = Some(self.local_clock_milli);
+
+                // Never roll back newer committed or compacted state.
+                if last_included_index <= self.commit_index
+                    || last_included_index <= self.snapshot_last_index
+                {
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::InstallSnapshotResp {
+                            term: self.current_term,
+                            last_included_index,
+                            chunk_index,
+                            accepted: true,
+                            next_expected_offset: total_chunks,
+                            received_chunks_mask: full_mask(total_chunks),
+                            snapshot_complete: true,
+                        },
+                    });
+                    return;
+                }
+
+                // Stale reordered chunk guard: preserve newer staged snapshot intact.
+                if let Some(staged) = &self.incoming_snapshot {
+                    if staged.last_included_index > last_included_index {
+                        outbox.push(OutboundRpc {
+                            from: self.id,
+                            to: from,
+                            payload: RpcPayload::InstallSnapshotResp {
+                                term: self.current_term,
+                                last_included_index: staged.last_included_index,
+                                chunk_index,
+                                accepted: false,
+                                next_expected_offset: staged.next_expected_offset(),
+                                received_chunks_mask: staged.received_mask,
+                                snapshot_complete: false,
+                            },
+                        });
+                        return;
+                    }
+                }
+
+                let need_fresh = match &self.incoming_snapshot {
+                    None => true,
+                    Some(staged) => staged.last_included_index < last_included_index,
+                };
+                if need_fresh {
+                    self.incoming_snapshot = Some(IncomingSnapshot {
+                        last_included_index,
+                        last_included_term,
+                        total_chunks,
+                        snapshot_config: snapshot_config.clone(),
+                        snapshot_digest: snapshot_digest.clone(),
+                        chunks: Vec::new(),
+                        received_mask: 0,
+                    });
+                }
+
+                let mismatch = self.incoming_snapshot.as_ref().is_some_and(|staged| {
+                    staged.total_chunks != total_chunks
+                        || staged.last_included_term != last_included_term
+                        || staged.snapshot_digest != snapshot_digest
+                });
+                if mismatch {
+                    self.incoming_snapshot = None;
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::InstallSnapshotResp {
+                            term: self.current_term,
+                            last_included_index,
+                            chunk_index,
+                            accepted: false,
+                            next_expected_offset: 0,
+                            received_chunks_mask: 0,
+                            snapshot_complete: false,
+                        },
+                    });
+                    return;
+                }
+
+                let (complete, next_offset, recv_mask) =
+                    if let Some(staged) = self.incoming_snapshot.as_mut() {
+                        if !staged.chunks.iter().any(|(idx, _)| *idx == chunk_index) {
+                            staged.chunks.push((chunk_index, entries));
+                        }
+                        if let Some(bit) = 1u64.checked_shl(chunk_index) {
+                            staged.received_mask |= bit;
+                        }
+                        let is_done = staged.received_mask == full_mask(total_chunks);
+                        (is_done, staged.next_expected_offset(), staged.received_mask)
+                    } else {
+                        (false, 0, 0)
+                    };
+
+                if !complete {
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::InstallSnapshotResp {
+                            term: self.current_term,
+                            last_included_index,
+                            chunk_index,
+                            accepted: true,
+                            next_expected_offset: next_offset,
+                            received_chunks_mask: recv_mask,
+                            snapshot_complete: false,
+                        },
+                    });
+                    return;
+                }
+
+                let Some(mut staged) = self.incoming_snapshot.take() else {
+                    return;
+                };
+                staged.chunks.sort_unstable_by_key(|(idx, _)| *idx);
+                let mut new_kv = BTreeMap::new();
+                for (_, chunk_entries) in &staged.chunks {
+                    for (k, v) in chunk_entries {
+                        new_kv.insert(k.clone(), *v);
+                    }
+                }
+                let actual_digest = canonical_snapshot_digest(
+                    staged.last_included_index,
+                    staged.last_included_term,
+                    &new_kv,
+                    &staged.snapshot_config,
+                );
+                if actual_digest != staged.snapshot_digest {
+                    outbox.push(OutboundRpc {
+                        from: self.id,
+                        to: from,
+                        payload: RpcPayload::InstallSnapshotResp {
+                            term: self.current_term,
+                            last_included_index,
+                            chunk_index,
+                            accepted: false,
+                            next_expected_offset: 0,
+                            received_chunks_mask: 0,
+                            snapshot_complete: false,
+                        },
+                    });
+                    return;
+                }
+
+                // Ongaro Fig. 13 #6–#7: retain matching suffix if boundary entry matches; else discard log.
+                let keep_suffix =
+                    self.term_at(staged.last_included_index) == Some(staged.last_included_term);
+                if keep_suffix {
+                    self.log.retain(|e| e.index > staged.last_included_index);
+                } else {
+                    self.log.clear();
+                }
+
+                self.snapshot_last_index = staged.last_included_index;
+                self.snapshot_last_term = staged.last_included_term;
+                self.snapshot_kv = new_kv.clone();
+                self.snapshot_config = staged.snapshot_config;
+                self.snapshot_last_config_index = staged.last_included_index;
+                self.kv_store = new_kv;
+                self.commit_index = self.commit_index.max(staged.last_included_index);
+                self.last_applied = self.last_applied.max(staged.last_included_index);
+                self.recompute_config_from_log();
+
+                effects.push(NodeEffect::SnapshotInstalled {
+                    node: self.id,
+                    last_included_index: staged.last_included_index,
+                    last_included_term: staged.last_included_term,
+                    snapshot_kv: self.snapshot_kv.clone(),
+                });
+
+                outbox.push(OutboundRpc {
+                    from: self.id,
+                    to: from,
+                    payload: RpcPayload::InstallSnapshotResp {
+                        term: self.current_term,
+                        last_included_index: staged.last_included_index,
+                        chunk_index,
+                        accepted: true,
+                        next_expected_offset: total_chunks,
+                        received_chunks_mask: full_mask(total_chunks),
+                        snapshot_complete: true,
+                    },
+                });
+            }
+            RpcPayload::InstallSnapshotResp {
+                term,
+                last_included_index,
+                chunk_index: _,
+                accepted,
+                next_expected_offset: _,
+                received_chunks_mask,
+                snapshot_complete,
+            } => {
+                if term > self.current_term {
+                    self.step_down(term, flags, rng, effects);
+                    return;
+                }
+                if self.role != Role::Leader || term != self.current_term {
+                    return;
+                }
+                // Count same-term InstallSnapshotResp as CheckQuorum liveness without modifying lease.
+                self.peer_last_ack_milli
+                    .insert(from, self.local_clock_milli);
+
+                if snapshot_complete {
+                    if self
+                        .snapshot_transfers
+                        .iter()
+                        .any(|(p, tr)| *p == from && tr.last_included_index <= last_included_index)
+                    {
+                        self.snapshot_transfers.retain(|(p, _)| *p != from);
+                    }
+                    let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
+                    let new_match = prev_match.max(last_included_index);
+                    self.match_index.insert(from, new_match);
+                    let cur_next = self.next_index.get(&from).copied().unwrap_or(1);
+                    self.next_index
+                        .insert(from, cur_next.max(new_match.saturating_add(1)));
+                    self.advance_leader_commit_index(flags, rng, outbox, effects);
+                    if self.role == Role::Leader {
+                        let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
+                        let updated_next = self.next_index.get(&from).copied().unwrap_or(1);
+                        if self.snapshot_last_index > 0 && updated_next <= self.snapshot_last_index
+                        {
+                            self.send_install_snapshot_to(from, flags, outbox);
+                        } else {
+                            self.send_append_entries_to(from, active_ctx, outbox);
+                        }
+                    }
+                } else if !accepted {
+                    if self
+                        .snapshot_transfers
+                        .iter()
+                        .any(|(p, tr)| *p == from && tr.last_included_index <= last_included_index)
+                    {
+                        self.snapshot_transfers.retain(|(p, _)| *p != from);
+                    }
+                } else if let Some((_, transfer)) =
+                    self.snapshot_transfers.iter_mut().find(|(p, _)| *p == from)
+                {
+                    if transfer.last_included_index == last_included_index {
+                        // Replace mask with follower's reported progress so wipes retransmit cleanly.
+                        transfer.acked_mask = received_chunks_mask;
+                    }
+                }
+            }
         }
     }
 
@@ -1085,14 +1807,16 @@ impl RaftNode {
 
         // Figure 8 commit rule (§5.4.2): ONLY commit if log[N].term == self.current_term!
         if candidate_n > self.commit_index && self.term_at(candidate_n) == Some(self.current_term) {
+            let old_commit = self.commit_index;
             self.commit_index = candidate_n;
-            self.apply_committed_entries(effects);
+            self.emit_committed_entries(old_commit, candidate_n, effects);
+            self.apply_committed_entries(flags, effects);
 
             // Joint consensus phase 2: once C_{old,new} commits, propose C_new automatically.
             if self.maybe_propose_config_final() {
                 self.advance_leader_commit_index(flags, rng, outbox, effects);
                 let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
-                self.broadcast_append_entries(active_ctx, outbox);
+                self.broadcast_append_entries(flags, active_ctx, outbox);
             }
 
             // Ongaro §4.3: Once C_new commits and leader is no longer a voter, step down cleanly.
@@ -1105,19 +1829,35 @@ impl RaftNode {
         }
     }
 
-    fn apply_committed_entries(&mut self, effects: &mut Vec<NodeEffect>) {
+    fn emit_committed_entries(
+        &self,
+        old_commit: u64,
+        new_commit: u64,
+        effects: &mut Vec<NodeEffect>,
+    ) {
+        let mut newly = Vec::new();
+        for idx in old_commit.saturating_add(1)..=new_commit {
+            if let Some(entry) = self.entry_at(idx) {
+                newly.push(entry.clone());
+            }
+        }
+        if !newly.is_empty() {
+            effects.push(NodeEffect::EntriesCommitted {
+                node: self.id,
+                entries: newly,
+            });
+        }
+    }
+
+    fn apply_committed_entries(&mut self, flags: &RaftFlags, effects: &mut Vec<NodeEffect>) {
         while self.last_applied < self.commit_index {
-            let next_idx = self.last_applied + 1;
-            let pos = match usize::try_from(next_idx - 1) {
-                Ok(p) => p,
-                Err(_) => break,
-            };
-            let entry = match self.log.get(pos) {
+            let next_idx = self.last_applied.saturating_add(1);
+            let entry = match self.entry_at(next_idx) {
                 Some(e) => e.clone(),
                 None => break,
             };
             self.last_applied = next_idx;
-            match entry.command {
+            match entry.command.clone() {
                 Command::NoOp | Command::ConfigJoint { .. } | Command::ConfigFinal { .. } => {}
                 Command::Put {
                     key,
@@ -1154,6 +1894,16 @@ impl RaftNode {
                         });
                     }
                 }
+            }
+            effects.push(NodeEffect::EntryApplied {
+                node: self.id,
+                entry,
+            });
+            if flags.snapshot_threshold > 0
+                && self.last_applied.saturating_sub(self.snapshot_last_index)
+                    >= flags.snapshot_threshold
+            {
+                self.compact_to_applied(effects);
             }
         }
     }
@@ -1217,6 +1967,8 @@ impl RaftNode {
             is_joint: self.config.is_joint(),
             is_learner: !self.config.is_voter(self.id),
             election_progress_pct,
+            snapshot_last_index: self.snapshot_last_index,
+            snapshot_last_term: self.snapshot_last_term,
         }
     }
 
@@ -1237,6 +1989,9 @@ impl RaftNode {
             config: self.config.clone(),
             log: self.log.clone(),
             kv_store: self.kv_store.clone(),
+            snapshot_last_index: self.snapshot_last_index,
+            snapshot_last_term: self.snapshot_last_term,
+            snapshot_kv_count: u32::try_from(self.snapshot_kv.len()).unwrap_or(u32::MAX),
         }
     }
 }

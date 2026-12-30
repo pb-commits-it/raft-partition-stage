@@ -13,6 +13,7 @@ fn base_flags() -> RaftFlags {
         election_timeout_max: 28,
         heartbeat_interval: 5,
         lease_duration: 12,
+        ..RaftFlags::default()
     }
 }
 
@@ -653,4 +654,42 @@ fn deterministic_trace_hash_matches_across_repeated_runs() {
     let r2 = raft_core::run_simulation(&spec).expect("run 2");
     assert_eq!(r1.trace_sha256, r2.trace_sha256);
     assert_eq!(r1.trace_sha256.len(), 64);
+}
+
+#[test]
+fn v01_six_presets_preserve_canonical_trace_hashes() {
+    let pinned = [
+        (
+            "asymmetric-prevote",
+            "17bd46f2496d6277bdbae52a550e7753081d28b90f9c6858df59f065ad915997",
+        ),
+        (
+            "asymmetric-triangle-liveness",
+            "d13312c7fb5be00cd798a653639432932c328931325bc5301bbb9974291e9d2d",
+        ),
+        (
+            "figure8-commit",
+            "a975608cac74d71861ea82e9f61c834f6e7a8009ec59a8109614be64468ed68f",
+        ),
+        (
+            "joint-consensus",
+            "7b4230b649b9ba1e7b0f8a6840d1cb409e3cd4341dea4ea1d92d5d4d260778f4",
+        ),
+        (
+            "lease-clock-skew",
+            "fb7db44e96f267602d41dd81e07af2e3bec3367a82e2cc8e6c2d5d59bc42b89f",
+        ),
+        (
+            "stale-leader-read",
+            "f96e320612e94e9fbe43d66ba6702cb3a34dbaa644e14bca312f9df5a208cc9e",
+        ),
+    ];
+    for (id, expected_sha) in pinned {
+        let spec = raft_core::preset_spec(id).expect("v0.1 preset must exist");
+        let sim = raft_core::run_simulation(&spec).expect("v0.1 preset must run");
+        assert_eq!(
+            sim.trace_sha256, expected_sha,
+            "v0.1 preset {id} trace digest drifted from pinned canonical value"
+        );
+    }
 }

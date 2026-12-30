@@ -26,6 +26,14 @@ pub const MAX_SAFE_I64: i64 = 9_007_199_254_740_991;
 pub const MIN_SAFE_I64: i64 = -9_007_199_254_740_991;
 /// Maximum logical Raft timer value in ticks (prevents overflow when scaling to milli-ticks).
 pub const MAX_TIMER_TICKS: u64 = 1_000;
+/// Maximum automatic log-compaction snapshot threshold in entries.
+pub const MAX_SNAPSHOT_THRESHOLD: u64 = 128;
+/// Maximum key-value entries carried per `InstallSnapshot` chunk.
+pub const MAX_SNAPSHOT_CHUNK_ENTRIES: u64 = 64;
+/// Maximum total chunks allowed for a single snapshot transfer (64-bit ack bitmap).
+pub const MAX_SNAPSHOT_CHUNKS: u32 = 64;
+/// Maximum logical log index across compacted and uncompacted entries.
+pub const MAX_LOGICAL_LOG_INDEX: u64 = 4_096;
 
 /// Zero-indexed cluster node identifier (`0..5`, displayed as `A..E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -72,6 +80,10 @@ pub enum ReadMode {
     ReadIndex,
 }
 
+fn default_snapshot_chunk_entries() -> u64 {
+    2
+}
+
 /// Configurable Raft protocol flags and timers (in logical ticks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaftFlags {
@@ -83,6 +95,10 @@ pub struct RaftFlags {
     pub election_timeout_max: u64,
     pub heartbeat_interval: u64,
     pub lease_duration: u64,
+    #[serde(default)]
+    pub snapshot_threshold: u64,
+    #[serde(default = "default_snapshot_chunk_entries")]
+    pub snapshot_chunk_entries: u64,
 }
 
 impl Default for RaftFlags {
@@ -96,12 +112,14 @@ impl Default for RaftFlags {
             election_timeout_max: 28,
             heartbeat_interval: 5,
             lease_duration: 12,
+            snapshot_threshold: 0,
+            snapshot_chunk_entries: 2,
         }
     }
 }
 
 /// Joint-consensus cluster membership configuration (Ongaro PhD §4.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterConfig {
     pub c_old: BTreeSet<NodeId>,
     pub c_new: Option<BTreeSet<NodeId>>,
@@ -290,6 +308,27 @@ pub enum RpcPayload {
         send_local_milli: u64,
         read_ctx: Option<u64>,
     },
+    InstallSnapshotReq {
+        term: u64,
+        leader_id: NodeId,
+        last_included_index: u64,
+        last_included_term: u64,
+        chunk_index: u32,
+        total_chunks: u32,
+        entries: Vec<(String, i64)>,
+        snapshot_config: ClusterConfig,
+        snapshot_digest: String,
+        done: bool,
+    },
+    InstallSnapshotResp {
+        term: u64,
+        last_included_index: u64,
+        chunk_index: u32,
+        accepted: bool,
+        next_expected_offset: u32,
+        received_chunks_mask: u64,
+        snapshot_complete: bool,
+    },
 }
 
 impl RpcPayload {
@@ -308,6 +347,8 @@ impl RpcPayload {
                 }
             }
             Self::AppendEntriesResp { .. } => "AppendResp",
+            Self::InstallSnapshotReq { .. } => "InstallSnapshot",
+            Self::InstallSnapshotResp { .. } => "InstallSnapshotResp",
         }
     }
 
@@ -319,7 +360,9 @@ impl RpcPayload {
             | Self::RequestVoteReq { term, .. }
             | Self::RequestVoteResp { term, .. }
             | Self::AppendEntriesReq { term, .. }
-            | Self::AppendEntriesResp { term, .. } => *term,
+            | Self::AppendEntriesResp { term, .. }
+            | Self::InstallSnapshotReq { term, .. }
+            | Self::InstallSnapshotResp { term, .. } => *term,
         }
     }
 
@@ -361,6 +404,7 @@ pub enum MsgStatus {
     DroppedByLossRate,
     DroppedByUser,
     DroppedNodeCrashed,
+    DroppedByChunkFault,
 }
 
 /// Recorded network RPC trace entry.
@@ -378,6 +422,10 @@ pub struct MessageTrace {
     pub success: Option<bool>,
     pub read_ctx: Option<u64>,
     pub status: MsgStatus,
+    pub chunk_index: Option<u32>,
+    pub total_chunks: Option<u32>,
+    pub reordered: bool,
+    pub duplicated: bool,
 }
 
 /// Kind of client register operation.
@@ -479,6 +527,16 @@ pub enum EventAction {
     DropInFlightMsg {
         msg_id: u64,
     },
+    TriggerSnapshot {
+        node: NodeId,
+    },
+    SetSnapshotChunkFault {
+        from: NodeId,
+        to: NodeId,
+        drop_chunk: Option<u32>,
+        reorder_delay_ticks: u64,
+        duplicate_chunk: Option<u32>,
+    },
 }
 
 /// Complete deterministic input specification for a cluster simulation run.
@@ -544,6 +602,19 @@ impl ScenarioSpec {
         {
             return Err("invalid Raft timer configuration".to_string());
         }
+        if self.flags.snapshot_threshold > MAX_SNAPSHOT_THRESHOLD {
+            return Err(format!(
+                "snapshot_threshold {} exceeds maximum {MAX_SNAPSHOT_THRESHOLD}",
+                self.flags.snapshot_threshold
+            ));
+        }
+        if self.flags.snapshot_chunk_entries == 0
+            || self.flags.snapshot_chunk_entries > MAX_SNAPSHOT_CHUNK_ENTRIES
+        {
+            return Err(format!(
+                "snapshot_chunk_entries must be in 1..={MAX_SNAPSHOT_CHUNK_ENTRIES}"
+            ));
+        }
         if self.initial_voters.is_empty() {
             return Err("initial_voters cannot be empty".to_string());
         }
@@ -562,6 +633,19 @@ impl ScenarioSpec {
             validate_action(&ev.action, self.node_count)?;
         }
         Ok(())
+    }
+
+    /// Returns `true` iff this scenario enables any v0.2 protocol flags or events.
+    /// Derived strictly from input specification fields so v0.1 digests remain stable.
+    pub fn uses_v2_features(&self) -> bool {
+        self.flags.snapshot_threshold != 0
+            || self.flags.snapshot_chunk_entries != 2
+            || self.events.iter().any(|ev| {
+                matches!(
+                    ev.action,
+                    EventAction::TriggerSnapshot { .. } | EventAction::SetSnapshotChunkFault { .. }
+                )
+            })
     }
 }
 
@@ -673,6 +757,38 @@ fn validate_action(action: &EventAction, node_count: u8) -> Result<(), String> {
                 return Err("DropInFlightMsg msg_id exceeds safe integer limit".to_string());
             }
         }
+        EventAction::TriggerSnapshot { node } => {
+            if node.0 >= node_count {
+                return Err("TriggerSnapshot node out of range".to_string());
+            }
+        }
+        EventAction::SetSnapshotChunkFault {
+            from,
+            to,
+            drop_chunk,
+            reorder_delay_ticks,
+            duplicate_chunk,
+        } => {
+            if from.0 >= node_count || to.0 >= node_count {
+                return Err("SetSnapshotChunkFault node out of range".to_string());
+            }
+            if from == to {
+                return Err("SetSnapshotChunkFault requires distinct nodes".to_string());
+            }
+            if *reorder_delay_ticks > MAX_DELAY_TICKS {
+                return Err(format!("reorder_delay_ticks must be <= {MAX_DELAY_TICKS}"));
+            }
+            if let Some(c) = drop_chunk {
+                if *c >= MAX_SNAPSHOT_CHUNKS {
+                    return Err(format!("drop_chunk must be < {MAX_SNAPSHOT_CHUNKS}"));
+                }
+            }
+            if let Some(c) = duplicate_chunk {
+                if *c >= MAX_SNAPSHOT_CHUNKS {
+                    return Err(format!("duplicate_chunk must be < {MAX_SNAPSHOT_CHUNKS}"));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -692,6 +808,8 @@ pub struct NodeSummary {
     pub is_joint: bool,
     pub is_learner: bool,
     pub election_progress_pct: u8,
+    pub snapshot_last_index: u64,
+    pub snapshot_last_term: u64,
 }
 
 /// Compact snapshot emitted for every tick `0..=max_ticks`.
@@ -731,6 +849,9 @@ pub struct NodeDetail {
     pub config: ClusterConfig,
     pub log: Vec<LogEntry>,
     pub kv_store: BTreeMap<String, i64>,
+    pub snapshot_last_index: u64,
+    pub snapshot_last_term: u64,
+    pub snapshot_kv_count: u32,
 }
 
 /// Complete single-tick inspection payload.
@@ -798,6 +919,12 @@ pub struct SimMetrics {
     pub dropped_by_loss_rate: u64,
     pub dropped_by_user: u64,
     pub dropped_node_crashed: u64,
+    pub snapshots_taken: u32,
+    pub snapshots_installed: u32,
+    pub snapshot_chunks_sent: u64,
+    pub snapshot_chunks_dropped: u64,
+    pub snapshot_chunks_reordered: u64,
+    pub snapshot_chunks_duplicated: u64,
 }
 
 /// Full output produced by `run_simulation`.

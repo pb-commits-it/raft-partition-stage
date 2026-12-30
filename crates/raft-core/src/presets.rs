@@ -44,6 +44,7 @@ fn base_flags() -> RaftFlags {
         election_timeout_max: 28,
         heartbeat_interval: 5,
         lease_duration: 12,
+        ..RaftFlags::default()
     }
 }
 
@@ -62,7 +63,7 @@ fn link_event(at_tick: u64, from: u8, to: u8, up: bool, drop_hb: bool) -> Schedu
     }
 }
 
-/// Returns all 6 built-in production Raft failure presets in canonical order.
+/// Returns all built-in production Raft failure presets in canonical order.
 pub fn all_presets() -> Vec<PresetMetadata> {
     vec![
         preset_asymmetric_prevote(),
@@ -71,6 +72,7 @@ pub fn all_presets() -> Vec<PresetMetadata> {
         preset_lease_clock_skew(),
         preset_joint_consensus(),
         preset_figure8_commit(),
+        preset_snapshot_chunk_chaos(),
     ]
 }
 
@@ -383,6 +385,80 @@ fn preset_figure8_commit() -> PresetMetadata {
         category: "Safety §5.4.2".to_string(),
         summary: "Leader A replicates a prior-term entry to a majority after crash/recovery, yet refuses to commit it directly until a current-term entry replicates, preserving Leader Completeness.".to_string(),
         default_scrub_tick: 95,
+        default_spec: spec,
+    }
+}
+
+fn preset_snapshot_chunk_chaos() -> PresetMetadata {
+    let mut flags = base_flags();
+    flags.pre_vote = true;
+    flags.check_quorum = true;
+    flags.read_mode = ReadMode::ReadIndex;
+    flags.snapshot_threshold = 4;
+    flags.snapshot_chunk_entries = 2;
+
+    let mut events = Vec::new();
+    // Partition follower E bidirectionally at tick 26 so it lags behind compaction.
+    for p in 0..4u8 {
+        events.push(link_event(26, p, 4, false, false));
+        events.push(link_event(26, 4, p, false, false));
+    }
+    // Commit 6 distinct keys so leader A compacts its prefix into a multi-chunk snapshot.
+    for (idx, (at_tick, key, value)) in [
+        (32u64, "k1", 10i64),
+        (38, "k2", 20),
+        (44, "k3", 30),
+        (50, "k4", 40),
+        (56, "k5", 50),
+        (62, "k6", 60),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = idx;
+        events.push(ScheduledEvent {
+            at_tick,
+            action: EventAction::ClientPut {
+                target: None,
+                key: key.to_string(),
+                value,
+            },
+        });
+    }
+    // Heal {A..D} <-> E at tick 78 and inject chunk drop, reorder, and duplicate faults on A -> E.
+    for p in 0..4u8 {
+        events.push(link_event(78, p, 4, true, false));
+        events.push(link_event(78, 4, p, true, false));
+    }
+    events.push(ScheduledEvent {
+        at_tick: 78,
+        action: EventAction::SetSnapshotChunkFault {
+            from: NodeId(0),
+            to: NodeId(4),
+            drop_chunk: Some(1),
+            reorder_delay_ticks: 6,
+            duplicate_chunk: Some(0),
+        },
+    });
+    events.push(ScheduledEvent {
+        at_tick: 150,
+        action: EventAction::ClientGet {
+            target: None,
+            key: "k6".to_string(),
+        },
+    });
+
+    let mut spec = ScenarioSpec::new(5, 19, 180, flags);
+    spec.preset_id = "snapshot-chunk-chaos".to_string();
+    spec.events = events;
+
+    PresetMetadata {
+        id: "snapshot-chunk-chaos".to_string(),
+        label: "07 · Snapshot Compaction & Chunked InstallSnapshot Chaos".to_string(),
+        short_label: "Snapshot Chaos".to_string(),
+        category: "Compaction §7".to_string(),
+        summary: "Leader A compacts committed entries while E is partitioned, then transfers a chunked InstallSnapshot across dropped, reordered, and duplicated chunks before replicating the tail.".to_string(),
+        default_scrub_tick: 84,
         default_spec: spec,
     }
 }

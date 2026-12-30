@@ -1,4 +1,4 @@
-//! Compact, versioned, strictly validated hash-URL Seed codec (`#v=1&...`).
+//! Compact, versioned, strictly validated hash-URL Seed codec (`#v=1&...` / `#v=2&...`).
 
 use crate::model::{
     is_valid_key, EventAction, NodeId, RaftFlags, ReadMode, ScenarioSpec, ScheduledEvent,
@@ -9,9 +9,11 @@ use crate::model::{
 pub const MAX_URL_LEN: usize = 4_096;
 
 /// Encodes a `ScenarioSpec` and active `scrub_tick` into a compact deterministic seed query string
-/// suitable for URL hash fragments (`#v=1&...`).
+/// suitable for URL hash fragments (`#v=1&...` for v0.1-compatible specs, `#v=2&...` when v0.2
+/// flags or events are present).
 pub fn encode_url_state(spec: &ScenarioSpec, scrub_tick: u64) -> Result<String, String> {
     spec.validate()?;
+    let version = if spec.uses_v2_features() { 2 } else { 1 };
     let rm = match spec.flags.read_mode {
         ReadMode::StaleLocal => "s",
         ReadMode::LeaseRead => "l",
@@ -23,7 +25,7 @@ pub fn encode_url_state(spec: &ScenarioSpec, scrub_tick: u64) -> Result<String, 
     }
 
     let mut out = format!(
-        "v=1&p={}&n={}&seed={}&pv={}&cq={}&rm={}&noop={}&max={}&t={}&iv={}&et={}_{}_{}_{}",
+        "v={version}&p={}&n={}&seed={}&pv={}&cq={}&rm={}&noop={}&max={}&t={}&iv={}&et={}_{}_{}_{}",
         sanitize_slug(&spec.preset_id),
         spec.node_count,
         spec.seed,
@@ -39,6 +41,13 @@ pub fn encode_url_state(spec: &ScenarioSpec, scrub_tick: u64) -> Result<String, 
         spec.flags.heartbeat_interval,
         spec.flags.lease_duration,
     );
+
+    if spec.flags.snapshot_threshold != 0 {
+        out.push_str(&format!("&st={}", spec.flags.snapshot_threshold));
+    }
+    if spec.flags.snapshot_chunk_entries != 2 {
+        out.push_str(&format!("&sc={}", spec.flags.snapshot_chunk_entries));
+    }
 
     if !spec.events.is_empty() {
         out.push_str("&e=");
@@ -124,6 +133,15 @@ pub fn decode_url_state(raw: &str) -> Result<(ScenarioSpec, u64), String> {
                 flags.heartbeat_interval = parts[2].parse().map_err(|_| "invalid hb")?;
                 flags.lease_duration = parts[3].parse().map_err(|_| "invalid lease")?;
             }
+            "st" => {
+                flags.snapshot_threshold =
+                    v.parse::<u64>().map_err(|_| "invalid snapshot_threshold")?;
+            }
+            "sc" => {
+                flags.snapshot_chunk_entries = v
+                    .parse::<u64>()
+                    .map_err(|_| "invalid snapshot_chunk_entries")?;
+            }
             "e" => events_raw = Some(v),
             // Safely ignore display URL flags if present.
             "theme" | "still" | "y" => {}
@@ -131,8 +149,8 @@ pub fn decode_url_state(raw: &str) -> Result<(ScenarioSpec, u64), String> {
         }
     }
 
-    if version != Some(1) {
-        return Err("unsupported URL state version (expected v=1)".to_string());
+    if !matches!(version, Some(1 | 2)) {
+        return Err("unsupported URL state version (expected v=1 or v=2)".to_string());
     }
     if node_count != 3 && node_count != 5 {
         return Err(format!("node_count must be 3 or 5, got {node_count}"));
@@ -206,6 +224,21 @@ fn parse_opt_node(s: &str) -> Result<Option<NodeId>, String> {
     }
 }
 
+fn fmt_opt_u32(v: Option<u32>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn parse_opt_u32(s: &str) -> Result<Option<u32>, String> {
+    if s == "-" {
+        Ok(None)
+    } else {
+        Ok(Some(s.parse::<u32>().map_err(|_| "invalid chunk index")?))
+    }
+}
+
 fn encode_event(ev: &ScheduledEvent) -> String {
     let t = ev.at_tick;
     match &ev.action {
@@ -255,6 +288,20 @@ fn encode_event(ev: &ScheduledEvent) -> String {
             format!("J:{t}:{mask}")
         }
         EventAction::DropInFlightMsg { msg_id } => format!("D:{t}:{msg_id}"),
+        EventAction::TriggerSnapshot { node } => format!("S:{t}:{}", node.0),
+        EventAction::SetSnapshotChunkFault {
+            from,
+            to,
+            drop_chunk,
+            reorder_delay_ticks,
+            duplicate_chunk,
+        } => format!(
+            "F:{t}:{}:{}:{}:{reorder_delay_ticks}:{}",
+            from.0,
+            to.0,
+            fmt_opt_u32(*drop_chunk),
+            fmt_opt_u32(*duplicate_chunk)
+        ),
     }
 }
 
@@ -360,6 +407,26 @@ fn decode_event(token: &str, node_count: u8) -> Result<ScheduledEvent, String> {
             }
             EventAction::DropInFlightMsg {
                 msg_id: parts[2].parse().map_err(|_| "invalid msg_id")?,
+            }
+        }
+        "S" => {
+            if parts.len() != 3 {
+                return Err("malformed S event".to_string());
+            }
+            EventAction::TriggerSnapshot {
+                node: NodeId(parts[2].parse().map_err(|_| "invalid snapshot node")?),
+            }
+        }
+        "F" => {
+            if parts.len() != 7 {
+                return Err("malformed F event".to_string());
+            }
+            EventAction::SetSnapshotChunkFault {
+                from: NodeId(parts[2].parse().map_err(|_| "invalid fault from")?),
+                to: NodeId(parts[3].parse().map_err(|_| "invalid fault to")?),
+                drop_chunk: parse_opt_u32(parts[4])?,
+                reorder_delay_ticks: parts[5].parse().map_err(|_| "invalid reorder_delay")?,
+                duplicate_chunk: parse_opt_u32(parts[6])?,
             }
         }
         other => return Err(format!("unknown event code: {other}")),

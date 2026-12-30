@@ -44,7 +44,7 @@ function callWithJson(fn, obj) {
 const presetsLen = ex.raft_presets_json() >>> 0;
 const presetsPayload = readOutput(presetsLen);
 assert.equal(presetsPayload.ok, true);
-assert.equal(presetsPayload.presets.length, 6, "Expected 6 presets");
+assert.equal(presetsPayload.presets.length, 7, "Expected 7 presets");
 
 // 2. Live x86_64 native vs wasm32 SHA-256 trace digest parity across all 6 presets
 const targetDir = process.env.CARGO_TARGET_DIR
@@ -98,6 +98,21 @@ const staleRiSpec = structuredClone(staleMeta.default_spec);
 staleRiSpec.flags.read_mode = "ReadIndex";
 const staleRiRes = callWithJson(ex.raft_run_simulation, { spec: staleRiSpec });
 assert.equal(staleRiRes.linearizability.status, "Linearizable");
+
+// 4b. Snapshot compaction & chunked InstallSnapshot chaos preset in WASM
+const snapMeta = presetsPayload.presets.find((p) => p.id === "snapshot-chunk-chaos");
+assert.ok(snapMeta, "Expected snapshot-chunk-chaos preset");
+const snapRes = callWithJson(ex.raft_run_simulation, { spec: snapMeta.default_spec });
+assert.equal(snapRes.ok, true);
+assert.equal(snapRes.linearizability.status, "Linearizable");
+assert.ok(snapRes.metrics.snapshots_taken >= 1, "Expected snapshots_taken >= 1");
+assert.ok(snapRes.metrics.snapshots_installed >= 1, "Expected snapshots_installed >= 1");
+assert.ok(snapRes.metrics.snapshot_chunks_dropped >= 1, "Expected snapshot_chunks_dropped >= 1");
+assert.ok(snapRes.metrics.snapshot_chunks_reordered >= 1, "Expected snapshot_chunks_reordered >= 1");
+assert.ok(snapRes.metrics.snapshot_chunks_duplicated >= 1, "Expected snapshot_chunks_duplicated >= 1");
+const snapDetailEnd = readOutput(ex.raft_get_tick_detail(180) >>> 0);
+assert.equal(snapDetailEnd.ok, true);
+assert.ok(snapDetailEnd.detail.nodes[4].snapshot_last_index >= 4, "Node E must have installed snapshot");
 
 // 5. URL encode/decode round-trip via WASM
 const encRes = callWithJson(ex.raft_encode_url, { spec: asymPvSpec, tick: 64 });
@@ -153,5 +168,5 @@ const peakBytes = ex.memory.buffer.byteLength;
 assert.ok(peakBytes <= 16 * 1024 * 1024, `WASM memory ${peakBytes} B exceeded 16 MiB stress bound`);
 
 console.log(
-  `test_wasm_headless.mjs: PASS (6/6 presets, 6/6 x86_64==wasm32 SHA-256 parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
+  `test_wasm_headless.mjs: PASS (7/7 presets, 7/7 x86_64==wasm32 SHA-256 parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
 );
