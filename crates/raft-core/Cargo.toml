@@ -1,0 +1,11 @@
+[package]
+name = "raft-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic Ongaro Raft consensus engine, asymmetric virtual network matrix, and linearizability checker"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

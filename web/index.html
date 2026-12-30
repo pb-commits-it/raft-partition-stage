@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Zero-server Rust/WebAssembly Ongaro Raft consensus debugger with directed asymmetric link matrix, PreVote, CheckQuorum, ReadIndex vs clock-skewed lease reads, joint consensus, and Porcupine linearizability checking.">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>raft-partition-stage · Deterministic Raft Split-Brain &amp; Pre-Vote Workbench</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preload" href="./fonts/instrument-serif-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/inter-tight-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/IBMPlexMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+  <script src="./theme.js"></script>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-wasm-ready="0">
+  <a class="skip" href="#hero-plate">Skip to Raft partition stage</a>
+  <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <strong class="brand-name">raft-partition-stage</strong>
+        <span class="brand-meta mono">Rust/WASM · Deterministic</span>
+      </div>
+      <nav class="nav" aria-label="Primary navigation">
+        <a class="nav-desktop" href="#hero-plate">Stage</a>
+        <a class="nav-desktop" href="#drawers">Inspect</a>
+        <a class="nav-desktop" href="#method-anchor">Method</a>
+        <button id="copy-url-btn" class="btn btn-sm" type="button">Share URL</button>
+        <button id="theme-toggle" class="btn btn-sm" type="button" aria-pressed="false">Dark Theme</button>
+      </nav>
+    </header>
+
+    <main id="main">
+      <section class="hero-band" aria-labelledby="hero-heading">
+        <div class="hero-head">
+          <div class="hero-copy">
+            <h1 id="hero-heading">Slice asymmetric links; watch Raft split-brain &amp; <em>Pre-Vote</em> live.</h1>
+            <p class="hero-sub">Cut directed paths, drop heartbeats, or inject stale reads on a deterministic Rust/WASM Ongaro Raft cluster with Porcupine linearizability checking.</p>
+          </div>
+          <div class="hero-controls">
+            <div class="preset-bar">
+              <label for="preset-select" class="sr-only">Select Raft failure preset</label>
+              <select id="preset-select" class="select-ctrl"></select>
+              <button id="btn-reset-preset" class="btn btn-sm" type="button">Reset</button>
+            </div>
+            <div class="guard-bar">
+              <button id="toggle-prevote" class="btn btn-sm guard-toggle" type="button" aria-pressed="false">PreVote</button>
+              <button id="toggle-checkquorum" class="btn btn-sm guard-toggle" type="button" aria-pressed="false">CheckQuorum</button>
+              <div class="rm-segmented" role="group" aria-label="Client read mode">
+                <button class="seg-btn" type="button" data-rm="StaleLocal" aria-pressed="false">Stale</button>
+                <button class="seg-btn" type="button" data-rm="LeaseRead" aria-pressed="false">Lease</button>
+                <button class="seg-btn" type="button" data-rm="ReadIndex" aria-pressed="true">ReadIndex</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div id="hero-plate" class="hero-plate">
+          <div class="plate-meta">
+            <div class="plate-meta-left mono">
+              <span id="plate-caption">ASYMMETRIC PREVOTE · SEED 19 · 5 NODES</span>
+              <span id="status-pill" class="status-pill">TICK 63 · INITIALIZING…</span>
+            </div>
+            <a id="proof-chip" class="proof-chip mono" href="#drawers">5/5 Safety · Porcupine</a>
+          </div>
+
+          <div class="hero-split">
+            <div class="panel-box">
+              <div class="panel-hdr">
+                <div class="panel-title-wrap">
+                  <strong>Directed Cluster Topology &amp; In-Flight RPCs</strong>
+                  <span id="topo-hint" class="panel-hint mono">Paired arcs (u→v ≠ v→u) · solid = open · dashed = cut</span>
+                </div>
+                <div class="scrub-btns">
+                  <button id="btn-step-back" class="btn btn-sm" type="button">−1<span class="sr-only"> tick</span></button>
+                  <button id="btn-play" class="btn btn-sm" type="button" aria-pressed="false">Play</button>
+                  <button id="btn-step-fwd" class="btn btn-sm" type="button">+1<span class="sr-only"> tick</span></button>
+                </div>
+              </div>
+
+              <div class="topo-stage">
+                <svg id="topo-svg" class="topo-svg" viewBox="0 0 460 248" role="img" aria-label="Directed Raft cluster topology showing asymmetric links and in-flight RPCs at the active tick"></svg>
+              </div>
+
+              <div id="node-strip" class="node-strip mono" aria-label="Active node states at current tick"></div>
+
+              <div class="scrubber-bar">
+                <label for="tick-slider" id="tick-label" class="scrub-lbl mono">Tick 63 / 160</label>
+                <input id="tick-slider" class="tick-slider" type="range" min="0" max="160" value="63" step="1">
+              </div>
+            </div>
+
+            <div class="panel-box">
+              <div class="panel-hdr">
+                <div class="panel-title-wrap">
+                  <strong>Asymmetric Link Matrix (From → To)</strong>
+                  <span class="panel-hint mono">Click or press Enter (≥44px): → Open · ✕ Cut · ⊘ Drop Heartbeats</span>
+                </div>
+                <button id="btn-heal-all" class="btn btn-sm" type="button">Heal All</button>
+              </div>
+
+              <div class="right-stack">
+                <div class="matrix-layout">
+                  <div id="matrix-grid" class="matrix-grid" role="group" aria-label="Directed asymmetric link matrix"></div>
+                  <aside class="matrix-legend mono" aria-label="Active link matrix counts at current tick">
+                    <div class="leg-title">Matrix @ Tick</div>
+                    <div class="leg-row"><span class="leg-dot open"></span><span id="leg-open">0 OPEN</span></div>
+                    <div class="leg-row"><span class="leg-dot cut"></span><span id="leg-cut">0 CUT</span></div>
+                    <div class="leg-row"><span class="leg-dot nohb"></span><span id="leg-nohb">0 NO-HB</span></div>
+                    <div id="leg-note" class="leg-note">Slice any off-diagonal cell to inject an asymmetric link fault at the current tick.</div>
+                  </aside>
+                </div>
+
+                <div class="spark-wrap">
+                  <div class="spark-hdr mono">
+                    <span>Term Inflation Over Full Run</span>
+                    <span id="spark-stat">Run max T1 by t=160</span>
+                  </div>
+                  <svg id="spark-svg" class="spark-svg" viewBox="0 0 460 72" role="img" aria-label="Term vs tick step chart over the complete simulation run"></svg>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="cf-block">
+            <div id="cf-scenario-hdr" class="cf-hdr mono">COUNTERFACTUAL SWEEP · SCENARIO: LOADING · RUN TICKS 0–160</div>
+            <div id="verdict-strip" class="verdict-strip" aria-label="Protocol counterfactual comparison over the active scenario"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="drawers" class="drawers-section" aria-label="Deep inspection drawers">
+        <div class="tabs-bar" role="tablist" aria-label="Inspection views">
+          <button id="tab-lin" class="tab-btn" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="panel-lin">1 · Linearizability &amp; Faults</button>
+          <button id="tab-logs" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-logs">2 · Logs &amp; Joint Quorum</button>
+          <button id="tab-rpcs" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-rpcs">3 · RPC Packet Trace</button>
+          <button id="tab-method" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-method">4 · Invariants, URL &amp; Method</button>
+        </div>
+
+        <div id="panel-lin" class="drawer-panel" role="tabpanel" aria-labelledby="tab-lin"></div>
+        <div id="panel-logs" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-logs"></div>
+        <div id="panel-rpcs" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-rpcs"></div>
+        <div id="panel-method" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-method"></div>
+      </section>
+    </main>
+
+    <footer id="method-anchor" class="foot mono">
+      <span class="foot-id">raft-partition-stage · DWG RP-01 · Deterministic Ongaro Raft + Porcupine Checker · pb-commits-it</span>
+      <span id="foot-telemetry">WASM telemetry loading…</span>
+    </footer>
+  </div>
+
+  <script src="./raft-wasm.js" defer></script>
+  <script src="./app.js" defer></script>
+</body>
+</html>

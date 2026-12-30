@@ -1,0 +1,15 @@
+[package]
+name = "raft-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-import WebAssembly C-ABI bridge for raft-core"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+raft-core = { path = "../raft-core" }
+serde.workspace = true
+serde_json.workspace = true

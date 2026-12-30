@@ -1,0 +1,22 @@
+title = "raft-partition-stage gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Exclude untracked local build artifacts and caches from directory scans"
+paths = [
+  '''^target/''',
+  '''^\.toolchain/''',
+  '''^dist/''',
+  '''^web/dist/''',
+  '''^web/node_modules/''',
+]
+
+[[allowlists]]
+description = "Allow bundled base64 WOFF2 font data URIs inside static SVG architecture plates only"
+paths = ['''^assets/architecture-(light|dark)\.svg$''']
+regexTarget = "match"
+regexes = [
+  '''data:font/woff2;base64,[A-Za-z0-9+/=]+''',
+]
