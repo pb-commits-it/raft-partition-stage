@@ -23,26 +23,33 @@ fs.mkdirSync(ASSETS_DIR, { recursive: true });
 const metrics = fs.existsSync(METRICS_PATH)
   ? JSON.parse(fs.readFileSync(METRICS_PATH, "utf8"))
   : {
-      wasmRawKiB: 318.0,
-      wasmGzipKiB: 128.1,
-      wasmBrotliKiB: 104.4,
-      embeddedJsKiB: 424.3,
-      embeddedJsGzipKiB: 170.4,
-      embeddedJsBrotliKiB: 140.7,
+      wasmOptApplied: false,
+      wasmRawKiB: 476.3,
+      wasmGzipKiB: 149.8,
+      wasmBrotliKiB: 122.1,
+      embeddedJsKiB: 635.3,
+      embeddedJsGzipKiB: 208.5,
+      embeddedJsBrotliKiB: 169.5,
     };
 
 const DEFAULT_BENCH = {
-  coldFreshP50Ms: 2.909,
-  asymSweepP50Ms: 3.753,
-  scrubP50Ms: 0.094,
+  wasmOptApplied: Boolean(metrics.wasmOptApplied),
+  coldFreshP50Ms: 3.0,
+  asymSweepP50Ms: 4.0,
+  probeP50Ms: 14.0,
+  bundleVerifyP50Ms: 1.5,
+  scrubP50Ms: 0.1,
 };
 
 let benchDisplay = DEFAULT_BENCH;
 if (benchPath && fs.existsSync(benchPath)) {
   const rawBench = JSON.parse(fs.readFileSync(benchPath, "utf8"));
   benchDisplay = {
+    wasmOptApplied: Boolean(rawBench.wasm_opt_applied),
     coldFreshP50Ms: Number(rawBench.benchmarks.cold_instantiate_fresh_process.p50_ms),
     asymSweepP50Ms: Number(rawBench.benchmarks.asymmetric_prevote_full_sweep_160t.p50_ms),
+    probeP50Ms: Number(rawBench.benchmarks.read_drift_probe_12rate.p50_ms),
+    bundleVerifyP50Ms: Number(rawBench.benchmarks.trace_bundle_verify.p50_ms),
     scrubP50Ms: Number(rawBench.benchmarks.tick_detail_scrub.p50_ms),
   };
 }
@@ -195,10 +202,13 @@ function renderPlate(theme) {
 
   const coldMs = benchDisplay.coldFreshP50Ms.toFixed(2);
   const sweepMs = benchDisplay.asymSweepP50Ms.toFixed(2);
+  const probeMs = benchDisplay.probeP50Ms.toFixed(2);
+  const verifyMs = benchDisplay.bundleVerifyP50Ms.toFixed(2);
   const scrubMs = benchDisplay.scrubP50Ms.toFixed(2);
+  const optTag = benchDisplay.wasmOptApplied ? "wasm-opt -Oz" : "rustc -Oz/LTO";
 
   return `<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="raft-partition-stage architecture plate (${theme} theme)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="raft-partition-stage v0.2.0 architecture plate (${theme} theme)">
   <metadata id="font-license">
 ${FONT_LICENSE_XML}
   </metadata>
@@ -222,12 +232,12 @@ ${FONT_LICENSE_XML}
 
   <!-- Header & Architectural Title Block -->
   <line x1="20" y1="104" x2="1180" y2="104" stroke="${c.ink}" stroke-width="1.4"/>
-  <text x="40" y="58" class="serif" font-size="34" fill="${c.ink}" data-max-w="740">raft-partition-stage · Deterministic Raft &amp; Pre-Vote Engine</text>
-  <text x="40" y="86" class="sans" font-size="13.5" fill="${c.ink2}" data-max-w="780">Zero-server Rust/WASM Ongaro Raft simulator with asymmetric link matrix and Porcupine linearizability checker</text>
+  <text x="40" y="58" class="serif" font-size="34" fill="${c.ink}" data-max-w="740">raft-partition-stage · Deterministic Raft Workbench</text>
+  <text x="40" y="86" class="sans" font-size="13.5" fill="${c.ink2}" data-max-w="780">Zero-server Rust/WASM Ongaro Raft engine with chunked InstallSnapshot, TimeoutNow, drift probe &amp; replay CLI</text>
 
   <rect x="844" y="34" width="316" height="56" fill="${c.paperHi}" stroke="${c.rule}" stroke-width="1.2"/>
   <line x1="844" y1="62" x2="1160" y2="62" stroke="${c.rule}" stroke-width="1"/>
-  <text x="856" y="52" class="mono-b" font-size="11.5" fill="${c.ink}" data-max-w="294">DWG RP-01 · REV B · 2026-12-29</text>
+  <text x="856" y="52" class="mono-b" font-size="11.5" fill="${c.ink}" data-max-w="294">DWG RP-01 · REV C · v0.2.0</text>
   <text x="856" y="80" class="mono" font-size="11" fill="${c.ink3}" data-max-w="294">SCALE 1:1 · RUST/WASM · PB-COMMITS-IT</text>
 
   <!-- Column 1: Core Engine & Directed Matrix -->
@@ -236,21 +246,21 @@ ${FONT_LICENSE_XML}
   <line x1="56" y1="158" x2="380" y2="158" stroke="${c.rule}" stroke-width="1"/>
   <text x="56" y="182" class="sans-b" font-size="13.5" fill="${c.ink}" data-max-w="324">Independent asymmetric paths (u→v ≠ v→u)</text>
   <text x="56" y="206" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• OPEN / CUT / Drop-Heartbeats-Only filter</text>
-  <text x="56" y="228" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Seeded SplitMix64 delay, jitter &amp; loss</text>
-  <text x="56" y="250" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Per-packet drop &amp; Crash/Restart events</text>
-  <text x="56" y="272" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Per-node clock skew (0.05× GC pause)</text>
+  <text x="56" y="228" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Chunk faults: drop, reorder &amp; duplicate</text>
+  <text x="56" y="250" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Seeded SplitMix64 delay, jitter &amp; crash</text>
+  <text x="56" y="272" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Per-node clock skew (0.001×–4.0×)</text>
   <text x="56" y="298" class="mono-b" font-size="11" fill="${c.vermInk}" data-max-w="324">Zero host entropy · bit-exact x86 == wasm32</text>
 
   <rect x="40" y="334" width="356" height="222" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.4"/>
   <text x="56" y="359" class="mono-b" font-size="12" fill="${c.cy}" data-max-w="324">02 · ONGARO RAFT CORE (ZERO UNSAFE)</text>
   <line x1="56" y1="368" x2="380" y2="368" stroke="${c.rule}" stroke-width="1"/>
-  <text x="56" y="392" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• PreVote (§9.6): stops term inflation</text>
-  <text x="56" y="416" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• CheckQuorum (§6.2): leader liveness guard</text>
-  <text x="56" y="440" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• ReadIndex (§6.4) vs LeaseRead vs Stale</text>
-  <text x="56" y="464" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Joint Consensus (§4.3): C_old → C_new</text>
-  <text x="56" y="488" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Figure 8 (§5.4.2): current-term commits</text>
-  <text x="56" y="512" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Continuous 5-invariant Figure 3 auditor</text>
-  <text x="56" y="538" class="mono-b" font-size="11" fill="${c.cy}" data-max-w="324">500-seed chaos fuzz: 0 safety violations</text>
+  <text x="56" y="392" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• PreVote (§9.6) &amp; CheckQuorum (§6.2)</text>
+  <text x="56" y="416" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Log compaction &amp; chunked InstallSnapshot</text>
+  <text x="56" y="440" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Lease-safe TimeoutNow transfer (§3.10)</text>
+  <text x="56" y="464" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Joint Consensus (§4.3) + learner catch-up</text>
+  <text x="56" y="488" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Figure 8 (§5.4.2) + sync 5-inv auditor</text>
+  <text x="56" y="512" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• ReadIndex vs bounded-drift LeaseRead</text>
+  <text x="56" y="538" class="mono-b" font-size="11" fill="${c.cy}" data-max-w="324">650-seed chaos/compaction/transfer: 0 fail</text>
 
   <!-- Column 2: Center Hero — Asymmetric Topology + Measured Term Staircase -->
   <rect x="416" y="124" width="368" height="432" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.6"/>
@@ -282,31 +292,31 @@ ${FONT_LICENSE_XML}
   <text x="434" y="519" class="mono-b" font-size="11" fill="${c.vermInk}" data-max-w="332">Vanilla Raft: max T${vanillaSim.metrics.max_term} · ${vanillaSim.metrics.leader_disruptions} disrupts · ${vanillaSim.metrics.spurious_term_bumps} bumps</text>
   <text x="434" y="539" class="mono-b" font-size="11" fill="${c.cy}" data-max-w="332">PreVote ON:   max T${pvSim.metrics.max_term} · ${pvSim.metrics.leader_disruptions} disrupts · ${pvSim.metrics.spurious_term_bumps} bumps</text>
 
-  <!-- Column 3: Linearizability + Zero-Import WASM + Seed URL -->
+  <!-- Column 3: Linearizability + Zero-Import WASM & Replay CLI -->
   <rect x="804" y="124" width="356" height="206" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.4"/>
-  <text x="820" y="149" class="mono-b" font-size="12" fill="${c.cy}" data-max-w="324">04 · PORCUPINE LINEARIZABILITY CHECKER</text>
+  <text x="820" y="149" class="mono-b" font-size="12" fill="${c.cy}" data-max-w="324">04 · PORCUPINE &amp; CLOCK-DRIFT PROBE</text>
   <line x1="820" y1="158" x2="1144" y2="158" stroke="${c.rule}" stroke-width="1"/>
-  <text x="820" y="182" class="sans-b" font-size="13.5" fill="${c.ink}" data-max-w="324">Exact per-key Wing-Gong bitset-DFS</text>
-  <text x="820" y="206" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Monotonic event_seq happens-before</text>
-  <text x="820" y="228" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• UncertainWrite optional log transitions</text>
-  <text x="820" y="250" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Minimal causal violation witnesses</text>
-  <text x="820" y="272" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• 200-history brute-force oracle: 0 FP/FN</text>
-  <text x="820" y="302" class="mono-b" font-size="11" fill="${c.vermInk}" data-max-w="324">Catches stale &amp; clock-skew lease reads</text>
+  <text x="820" y="182" class="sans-b" font-size="13.5" fill="${c.ink}" data-max-w="324">Exact Wing-Gong DFS + 12-rate drift sweep</text>
+  <text x="820" y="206" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• UncertainWrite optional log transitions</text>
+  <text x="820" y="228" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Relative drift bounds: 1.0× / 1.5× / 2.0×</text>
+  <text x="820" y="250" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Non-vacuous per-mode outcome verdicts</text>
+  <text x="820" y="272" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Lease breaks @ 50 / 25 / 10 milli-ticks</text>
+  <text x="820" y="302" class="mono-b" font-size="11" fill="${c.vermInk}" data-max-w="324">ReadIndex linearizable across all rates</text>
 
   <rect x="804" y="350" width="356" height="206" fill="${c.paperHi}" stroke="${c.ink}" stroke-width="1.4"/>
-  <text x="820" y="375" class="mono-b" font-size="12" fill="${c.cy}" data-max-w="324">05 · ZERO-IMPORT WASM &amp; SEED URL</text>
+  <text x="820" y="375" class="mono-b" font-size="12" fill="${c.cy}" data-max-w="324">05 · ZERO-IMPORT WASM &amp; REPLAY CLI</text>
   <line x1="820" y1="384" x2="1144" y2="384" stroke="${c.rule}" stroke-width="1"/>
-  <text x="820" y="408" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Standalone .wasm: ${Number(metrics.wasmRawKiB).toFixed(1)} KiB raw</text>
+  <text x="820" y="408" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• .wasm: ${Number(metrics.wasmRawKiB).toFixed(1)} KiB (${optTag})</text>
   <text x="820" y="430" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Compressed: ${Number(metrics.wasmGzipKiB).toFixed(1)} KiB gz · ${Number(metrics.wasmBrotliKiB).toFixed(1)} KiB br</text>
   <text x="820" y="452" class="mono" font-size="11.5" fill="${c.ink}" data-max-w="324">• Embedded JS: ${Number(metrics.embeddedJsKiB).toFixed(1)} KiB (${Number(metrics.embeddedJsBrotliKiB).toFixed(1)} br)</text>
-  <text x="820" y="474" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• 0 host imports · CSP connect-src 'none'</text>
-  <text x="820" y="496" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• Shareable #v=1 deterministic seed URLs</text>
-  <text x="820" y="528" class="mono-b" font-size="11" fill="${c.cy}" data-max-w="324">6/6 presets bit-exact x86_64 == wasm32</text>
+  <text x="820" y="474" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• 0 imports · CSP connect-src 'none'</text>
+  <text x="820" y="496" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="324">• #v=1/#v=2 URLs + v2 TraceBundle CLI</text>
+  <text x="820" y="528" class="mono-b" font-size="11" fill="${c.cy}" data-max-w="324">9/9 presets bit-exact x86_64 == wasm32</text>
 
   <!-- Bottom Measured Evidence Ledger -->
   <rect x="40" y="574" width="1120" height="68" fill="${c.paperLo}" stroke="${c.ink}" stroke-width="1.4"/>
   <text x="58" y="601" class="mono-b" font-size="12" fill="${c.ink}" data-max-w="1084">MEASURED CPU BENCHMARKS (X86_64 LINUX · NODE 24 · RUST 1.85.0 · GPU: NOT MEASURED)</text>
-  <text x="58" y="626" class="mono" font-size="11.5" fill="${c.ink2}" data-max-w="1084">Cold instantiate (fresh proc): ${coldMs} ms p50 · 160-tick full sweep: ${sweepMs} ms p50 · Tick detail replay: ${scrubMs} ms p50</text>
+  <text x="58" y="626" class="mono" font-size="11" fill="${c.ink2}" data-max-w="1084">Cold fresh proc: ${coldMs} ms · 160t sweep: ${sweepMs} ms · 12-rate probe: ${probeMs} ms · Bundle verify: ${verifyMs} ms · Scrub: ${scrubMs} ms (p50)</text>
 </svg>
 `;
 }

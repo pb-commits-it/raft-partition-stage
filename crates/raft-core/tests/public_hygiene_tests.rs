@@ -1,4 +1,6 @@
-use raft_core::{all_presets, preset_spec, run_simulation, EventAction, NodeId, Role};
+use raft_core::{
+    all_presets, preset_spec, run_simulation, EventAction, NodeId, Role, ENGINE_VERSION,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -424,4 +426,66 @@ fn public_attribution_notices_and_harness_hygiene_hold() {
         headless_test.contains("CARGO_TARGET_DIR"),
         "tools/test_wasm_headless.mjs must honor CARGO_TARGET_DIR"
     );
+
+    // Structural version parity across ENGINE_VERSION, Cargo.toml, and web/package.json.
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        cargo_toml.contains(&format!("version = \"{ENGINE_VERSION}\"")),
+        "Cargo.toml workspace version must match ENGINE_VERSION ({ENGINE_VERSION})"
+    );
+    let web_pkg = fs::read_to_string(root.join("web/package.json")).expect("read web/package.json");
+    assert!(
+        web_pkg.contains(&format!("\"version\": \"{ENGINE_VERSION}\"")),
+        "web/package.json version must match ENGINE_VERSION ({ENGINE_VERSION})"
+    );
+
+    // Headless replay CLI source presence and zero .github directory.
+    assert!(
+        root.join("crates/raft-core/src/bin/raft_replay.rs")
+            .is_file(),
+        "crates/raft-core/src/bin/raft_replay.rs must exist"
+    );
+    assert!(
+        !root.join(".github").exists(),
+        ".github directory must not exist on this repository"
+    );
+
+    // Opt-in top-level repository cleanliness check when STRICT_CLEAN_TREE=1 is set.
+    if std::env::var("STRICT_CLEAN_TREE").ok().as_deref() == Some("1") {
+        let allowed_top_level = [
+            ".cargo",
+            ".gitignore",
+            ".gitleaks.toml",
+            "Cargo.lock",
+            "Cargo.toml",
+            "LICENSE",
+            "README.md",
+            "THIRD_PARTY_NOTICES.md",
+            "assets",
+            "crates",
+            "scripts",
+            "tools",
+            "web",
+        ];
+        let mut unexpected = Vec::new();
+        for entry in fs::read_dir(&root).expect("read repo root").flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if matches!(
+                name.as_str(),
+                ".git" | ".toolchain" | "target" | "dist" | "node_modules"
+            ) {
+                continue;
+            }
+            if !allowed_top_level.contains(&name.as_str()) {
+                unexpected.push(name);
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "STRICT_CLEAN_TREE=1 found unexpected top-level entries: {:?}",
+            unexpected
+        );
+    }
 }

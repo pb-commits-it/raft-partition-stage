@@ -25,6 +25,12 @@ const wasmBrotliBytes = zlib.brotliCompressSync(wasmBytes, {
   params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
 }).length;
 
+const buildMetaPath = path.join(path.dirname(WASM_PATH), "wasm-build-meta.json");
+const wasmBuildMeta = fs.existsSync(buildMetaPath)
+  ? JSON.parse(fs.readFileSync(buildMetaPath, "utf8"))
+  : null;
+const wasmOptApplied = Boolean(wasmBuildMeta?.wasm_opt_applied);
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -106,10 +112,20 @@ function callJson(fn, obj) {
   return readJson(outLen);
 }
 
+function callRaw(fn, bytes) {
+  const ptr = ex.raft_alloc_input(bytes.length) >>> 0;
+  new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+  const outLen = fn(bytes.length) >>> 0;
+  return readJson(outLen);
+}
+
 const presets = readJson(ex.raft_presets_json() >>> 0).presets;
 const asym = presets.find((p) => p.id === "asymmetric-prevote").default_spec;
 const stale = presets.find((p) => p.id === "stale-leader-read").default_spec;
 const joint = presets.find((p) => p.id === "joint-consensus").default_spec;
+const snapChaos = presets.find((p) => p.id === "snapshot-chunk-chaos").default_spec;
+const jointTransfer = presets.find((p) => p.id === "joint-split-vote-transfer").default_spec;
+const driftBoundary = presets.find((p) => p.id === "read-drift-boundary").default_spec;
 
 // Warmup
 for (let i = 0; i < 5; i++) {
@@ -148,7 +164,48 @@ for (let i = 0; i < 60; i++) {
   jointSamples.push(performance.now() - t0);
 }
 
-// 7. On-demand tick detail lookup (scrubbing hot path, n=200)
+// 7. Snapshot compaction & chunked InstallSnapshot chaos 180-tick full sweep (n=60)
+const snapChaosSamples = [];
+for (let i = 0; i < 60; i++) {
+  const t0 = performance.now();
+  callJson(ex.raft_run_simulation, { spec: snapChaos, include_counterfactuals: true });
+  snapChaosSamples.push(performance.now() - t0);
+}
+
+// 8. Joint split-vote safety & TimeoutNow transfer 220-tick full sweep (n=60)
+const jointTransferSamples = [];
+for (let i = 0; i < 60; i++) {
+  const t0 = performance.now();
+  callJson(ex.raft_run_simulation, { spec: jointTransfer, include_counterfactuals: true });
+  jointTransferSamples.push(performance.now() - t0);
+}
+
+// 9. Clock-drift read anomaly probe (12-rate x 3-mode = 36 deterministic sims, n=20)
+const probeSamples = [];
+for (let i = 0; i < 20; i++) {
+  const t0 = performance.now();
+  callJson(ex.raft_run_read_probe, {
+    spec: driftBoundary,
+    target_node: 0,
+    fault_tick: 45,
+  });
+  probeSamples.push(performance.now() - t0);
+}
+
+// 10. TraceBundle v2 raw-byte parse + deterministic replay verification (n=60)
+const exportedBundle = callJson(ex.raft_export_trace_bundle, {
+  spec: snapChaos,
+  tick: 84,
+});
+const bundleRawBytes = enc.encode(exportedBundle.bundle_json);
+const traceVerifySamples = [];
+for (let i = 0; i < 60; i++) {
+  const t0 = performance.now();
+  callRaw(ex.raft_import_trace_bundle, bundleRawBytes);
+  traceVerifySamples.push(performance.now() - t0);
+}
+
+// 11. On-demand tick detail lookup (scrubbing hot path, n=200)
 const scrubSamples = [];
 for (let i = 0; i < 200; i++) {
   const t0 = performance.now();
@@ -162,9 +219,11 @@ const report = {
   node_version: process.version,
   gpu: "not measured",
   wasm_imports: WebAssembly.Module.imports(wasmMod).length,
+  wasm_opt_applied: wasmOptApplied,
   wasm_raw_bytes: wasmBytes.length,
   wasm_gzip_bytes: wasmGzipBytes,
   wasm_brotli_bytes: wasmBrotliBytes,
+  peak_wasm_memory_bytes: ex.memory.buffer.byteLength,
   benchmarks: {
     cold_instantiate_fresh_process: summarize(coldSamples),
     warm_in_process_instantiate: summarize(warmSamples),
@@ -172,6 +231,10 @@ const report = {
     asymmetric_prevote_full_sweep_160t: summarize(asymSweepSamples),
     stale_leader_read_full_sweep_150t: summarize(staleSamples),
     joint_consensus_full_sweep_190t: summarize(jointSamples),
+    snapshot_chunk_chaos_180t: summarize(snapChaosSamples),
+    joint_split_vote_transfer_220t: summarize(jointTransferSamples),
+    read_drift_probe_12rate: summarize(probeSamples),
+    trace_bundle_verify: summarize(traceVerifySamples),
     tick_detail_scrub: summarize(scrubSamples),
   },
 };

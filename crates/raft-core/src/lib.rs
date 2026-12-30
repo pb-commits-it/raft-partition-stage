@@ -16,7 +16,7 @@ pub mod trace_bundle;
 pub mod url_codec;
 
 /// Crate API version identifier.
-pub const ENGINE_VERSION: &str = "0.1.0";
+pub const ENGINE_VERSION: &str = "0.2.0";
 
 pub use linearizability::{
     check_linearizability, LinearizabilityResult, LinearizabilityStatus, LinearizationPoint,
@@ -51,6 +51,6 @@ mod tests {
 
     #[test]
     fn engine_version_matches_manifest() {
-        assert_eq!(ENGINE_VERSION, "0.1.0");
+        assert_eq!(ENGINE_VERSION, "0.2.0");
     }
 }

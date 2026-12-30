@@ -192,10 +192,23 @@ if (fs.existsSync(WASM_PATH)) {
       stdio: ["ignore", "pipe", "pipe"],
     });
     const report = JSON.parse(fs.readFileSync(outJson, "utf8"));
+    assert.equal(typeof report.wasm_opt_applied, "boolean", "bench report must include wasm_opt_applied");
+    assert.ok(report.peak_wasm_memory_bytes > 0, "bench report must include peak_wasm_memory_bytes");
     assert.equal(report.benchmarks?.cold_instantiate_fresh_process?.n, 30);
     assert.equal(report.benchmarks?.warm_in_process_instantiate?.n, 30);
     assert.ok(report.benchmarks.cold_instantiate_fresh_process.p50_ms > 0);
     assert.ok(report.benchmarks.warm_in_process_instantiate.p50_ms >= 0);
+    for (const v2Key of [
+      "snapshot_chunk_chaos_180t",
+      "joint_split_vote_transfer_220t",
+      "read_drift_probe_12rate",
+      "trace_bundle_verify",
+    ]) {
+      assert.ok(
+        report.benchmarks?.[v2Key]?.p50_ms > 0,
+        `bench report missing positive v0.2 benchmark key: ${v2Key}`
+      );
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -224,4 +237,12 @@ assert.ok(
   "tools/test_wasm_headless.mjs must honor CARGO_TARGET_DIR"
 );
 
-console.log("test_release_hygiene.mjs: PASS (Original Version IBM Plex Mono, OFL metadata, fresh-process bench contract, Chrome/CARGO_TARGET_DIR hygiene)");
+// 4. Zero runtime npm dependencies contract
+const webPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "web", "package.json"), "utf8"));
+assert.equal(
+  Object.keys(webPkg.dependencies || {}).length,
+  0,
+  "web/package.json must maintain zero runtime dependencies"
+);
+
+console.log("test_release_hygiene.mjs: PASS (Original Version IBM Plex Mono, OFL metadata, v0.2 bench contract, zero runtime deps, Chrome/CARGO_TARGET_DIR hygiene)");
