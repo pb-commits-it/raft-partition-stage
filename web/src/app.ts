@@ -1,7 +1,9 @@
 import {
+  patchMethodSeedUrl,
   renderLinearizabilityDrawer,
   renderLogsDrawer,
   renderMethodDrawer,
+  renderReadProbeDrawer,
   renderRpcsDrawer,
   type DrawerActions,
   type RpcFilter,
@@ -18,6 +20,7 @@ import {
   type LinkMode,
   type PresetMetadata,
   type ReadMode,
+  type ReadProbeReport,
   type RunResponse,
   type ScenarioSpec,
   type TickDetail,
@@ -50,10 +53,28 @@ class StageApp {
   private sim!: RunResponse;
   private detail!: TickDetail;
   private scrubTick = 63;
-  private activeTab: "lin" | "logs" | "rpcs" | "method" = "lin";
+  private activeTab: "lin" | "logs" | "rpcs" | "probe" | "method" = "lin";
   private rpcFilter: RpcFilter = "all";
   private playTimer: number | null = null;
   private announceTimer: number | null = null;
+
+  private bundleDraftText = "";
+  private exportedBundleJson = "";
+  private probeTargetNode = 0;
+  private probeDriftBoundMilli = 1000;
+  private cachedProbe: {
+    traceSha256: string;
+    targetNode: number;
+    driftBoundMilli: number;
+    report: ReadProbeReport;
+  } | null = null;
+  private cachedBundleVerify: {
+    traceSha256: string;
+    verified: boolean;
+    summary: string;
+  } | null = null;
+  private lastRenderedProbeSha: string | null = null;
+  private lastRenderedMethodSha: string | null = null;
 
   private readonly elSelect = mustEl<HTMLSelectElement>("preset-select");
   private readonly elTogglePv = mustEl<HTMLButtonElement>("toggle-prevote");
@@ -147,7 +168,8 @@ class StageApp {
     candidate: ScenarioSpec,
     nextTick: number,
     updateHash: boolean,
-    successMsg?: string
+    successMsg?: string,
+    verifiedImportSummary?: string
   ): boolean {
     try {
       const nextSim = this.engine.runSimulation(candidate, true);
@@ -157,9 +179,22 @@ class StageApp {
       this.sim = nextSim;
       this.detail = nextDetail;
       this.scrubTick = clampedTick;
+      this.cachedProbe = null;
+      this.exportedBundleJson = "";
+      this.probeTargetNode = Math.min(this.probeTargetNode, candidate.node_count - 1);
+      this.probeDriftBoundMilli = candidate.flags.clock_drift_bound_milli ?? 1000;
+      this.cachedBundleVerify = verifiedImportSummary
+        ? {
+            traceSha256: nextSim.trace_sha256,
+            verified: true,
+            summary: verifiedImportSummary,
+          }
+        : null;
+      this.lastRenderedProbeSha = null;
+      this.lastRenderedMethodSha = null;
       this.syncControls();
       this.renderCounterfactualCards();
-      this.renderCurrentTick(true);
+      this.renderCurrentTick(true, true);
       if (updateHash) {
         this.syncUrlHash();
       }
@@ -314,7 +349,8 @@ class StageApp {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(fullUrl).catch(() => {});
       }
-      this.elCopyUrl.textContent = "Copied #v=1";
+      const verTag = window.location.hash.startsWith("#v=2") ? "#v=2" : "#v=1";
+      this.elCopyUrl.textContent = `Copied ${verTag}`;
       this.announce("Deterministic seed URL copied to clipboard.");
       window.setTimeout(() => {
         this.elCopyUrl.textContent = "Share URL";
@@ -322,10 +358,11 @@ class StageApp {
     });
 
     // WAI-ARIA tablist with roving tabindex and ArrowLeft/ArrowRight/Home/End keyboard navigation
-    const tabs: Array<["lin" | "logs" | "rpcs" | "method", string, string]> = [
+    const tabs: Array<["lin" | "logs" | "rpcs" | "probe" | "method", string, string]> = [
       ["lin", "tab-lin", "panel-lin"],
       ["logs", "tab-logs", "panel-logs"],
       ["rpcs", "tab-rpcs", "panel-rpcs"],
+      ["probe", "tab-probe", "panel-probe"],
       ["method", "tab-method", "panel-method"],
     ];
 
@@ -342,7 +379,7 @@ class StageApp {
       if (focusTab) {
         mustEl(tabId).focus();
       }
-      this.renderActiveDrawer();
+      this.renderActiveDrawer(false);
     };
 
     tabs.forEach(([, tabId], idx) => {
@@ -366,7 +403,7 @@ class StageApp {
     });
 
     this.elProofChip.addEventListener("click", () => {
-      activateTab(3, false);
+      activateTab(4, false);
     });
   }
 
@@ -554,7 +591,7 @@ class StageApp {
     }
   }
 
-  private renderCurrentTick(useCachedDetail = false): void {
+  private renderCurrentTick(useCachedDetail = false, forceDrawerRebuild = false): void {
     if (!useCachedDetail) {
       this.detail = this.engine.getTickDetail(this.scrubTick);
     }
@@ -637,7 +674,7 @@ class StageApp {
       runAlert
     );
 
-    this.renderActiveDrawer();
+    this.renderActiveDrawer(forceDrawerRebuild);
   }
 
   private drawerActions(): DrawerActions {
@@ -712,6 +749,40 @@ class StageApp {
           `${currentlyCrashed ? "Restarted" : "Crashed"} node ${nodeLabel(node)} at tick ${this.scrubTick}.`
         );
       },
+      onInjectSnapshot: (node) => {
+        if (this.spec.events.length >= MAX_EVENTS) {
+          this.announce(`Event limit (${MAX_EVENTS}) reached.`);
+          return;
+        }
+        const cand = structuredClone(this.spec);
+        cand.events.push({
+          at_tick: this.scrubTick,
+          action: { TriggerSnapshot: { node } },
+        });
+        this.applyCandidate(
+          cand,
+          this.scrubTick,
+          true,
+          `Triggered log compaction snapshot on node ${nodeLabel(node)} at tick ${this.scrubTick}.`
+        );
+      },
+      onInjectTransfer: (target) => {
+        if (this.spec.events.length >= MAX_EVENTS) {
+          this.announce(`Event limit (${MAX_EVENTS}) reached.`);
+          return;
+        }
+        const cand = structuredClone(this.spec);
+        cand.events.push({
+          at_tick: this.scrubTick,
+          action: { TransferLeadership: { target } },
+        });
+        this.applyCandidate(
+          cand,
+          this.scrubTick,
+          true,
+          `Initiated lease-safe TimeoutNow leadership transfer to node ${nodeLabel(target)} at tick ${this.scrubTick}.`
+        );
+      },
       onProposeJoint: (newVoters) => {
         if (this.spec.events.length >= MAX_EVENTS) {
           this.announce(`Event limit (${MAX_EVENTS}) reached.`);
@@ -741,6 +812,42 @@ class StageApp {
         });
         this.applyCandidate(cand, this.scrubTick, true, `Dropped RPC packet #${msgId} sent at tick ${sendTick}.`);
       },
+      onRunProbe: (targetNode, driftBoundMilli) => {
+        this.probeTargetNode = targetNode;
+        this.probeDriftBoundMilli = driftBoundMilli;
+        const probeSpec = structuredClone(this.spec);
+        probeSpec.flags.clock_drift_bound_milli = driftBoundMilli;
+        const existingClockFault = this.spec.events.find(
+          (ev) => "SetClockRate" in ev.action && ev.action.SetClockRate.node === targetNode
+        );
+        const faultTick = existingClockFault
+          ? existingClockFault.at_tick
+          : Math.min(this.scrubTick, this.spec.max_ticks);
+        try {
+          const report = this.engine.runReadProbe({
+            spec: probeSpec,
+            target_node: targetNode,
+            fault_tick: faultTick,
+          });
+          this.cachedProbe = {
+            traceSha256: this.sim.trace_sha256,
+            targetNode,
+            driftBoundMilli,
+            report,
+          };
+          this.renderActiveDrawer(true);
+          const breakDesc =
+            report.critical_lease_break_rate_milli !== null
+              ? `LeaseRead breaks at <= ${report.critical_lease_break_rate_milli}`
+              : "no LeaseRead break observed";
+          this.announce(
+            `Clock-drift probe complete (${(driftBoundMilli / 1000).toFixed(1)}x bound): ${breakDesc}; ReadIndex ${report.read_index_always_linearizable ? "100% linearizable" : "check required"}.`
+          );
+        } catch (err: unknown) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.announce(`Clock-drift probe rejected: ${reason}`);
+        }
+      },
       onApplySeedUrl: (rawUrl) => {
         const trimmed = rawUrl.trim();
         if (!trimmed) return;
@@ -766,10 +873,91 @@ class StageApp {
         }
         this.announce("Scenario specification JSON copied.");
       },
+      onExportBundle: () => {
+        try {
+          const { bundle_json } = this.engine.exportTraceBundle(this.spec, this.scrubTick);
+          this.exportedBundleJson = bundle_json;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(bundle_json).catch(() => {});
+          }
+          this.renderActiveDrawer(true);
+          this.announce(
+            `Exported deterministic v2 trace bundle (${bundle_json.length} bytes, SHA ${this.sim.trace_sha256.slice(0, 12)}).`
+          );
+        } catch (err: unknown) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.announce(`Trace bundle export failed: ${reason}`);
+        }
+      },
+      onDownloadBundle: () => {
+        try {
+          const json =
+            this.exportedBundleJson ||
+            this.engine.exportTraceBundle(this.spec, this.scrubTick).bundle_json;
+          this.exportedBundleJson = json;
+          const blob = new Blob([json], { type: "application/json" });
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = `raft-trace-${this.spec.preset_id || "custom"}-v2.json`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+          this.renderActiveDrawer(true);
+          this.announce(`Downloaded deterministic v2 trace bundle (${json.length} bytes).`);
+        } catch (err: unknown) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.announce(`Trace bundle download failed: ${reason}`);
+        }
+      },
+      onImportBundle: (rawJson) => {
+        const trimmed = rawJson.trim();
+        if (!trimmed) {
+          this.announce("Trace bundle input is empty.");
+          return;
+        }
+        this.bundleDraftText = rawJson;
+        try {
+          const { verification, bundle } = this.engine.importTraceBundle(trimmed);
+          if (!verification.verified) {
+            this.cachedBundleVerify = {
+              traceSha256: this.sim.trace_sha256,
+              verified: false,
+              summary: `MISMATCH · ${verification.mismatches[0] ?? "digest mismatch"}`,
+            };
+            this.renderActiveDrawer(true);
+            this.announce(
+              `Trace bundle verification MISMATCH: active scenario preserved (${verification.mismatches.join("; ")}).`
+            );
+            return;
+          }
+          this.stopPlayback();
+          this.applyCandidate(
+            bundle.spec,
+            bundle.scrub_tick,
+            true,
+            `Verified and imported v2 trace bundle (${verification.actual_trace_sha256.slice(0, 12)}) at tick ${bundle.scrub_tick}.`,
+            `VERIFIED · SHA ${verification.actual_trace_sha256.slice(0, 12)}`
+          );
+        } catch (err: unknown) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.cachedBundleVerify = {
+            traceSha256: this.sim.trace_sha256,
+            verified: false,
+            summary: `REJECTED · ${reason}`,
+          };
+          this.renderActiveDrawer(true);
+          this.announce(`Trace bundle rejected: ${reason}`);
+        }
+      },
+      onBundleDraftChange: (text) => {
+        this.bundleDraftText = text;
+      },
     };
   }
 
-  private renderActiveDrawer(): void {
+  private renderActiveDrawer(forceRebuild = false): void {
     const actions = this.drawerActions();
     if (this.activeTab === "lin") {
       renderLinearizabilityDrawer(mustEl("panel-lin"), this.sim, this.detail, this.scrubTick, actions);
@@ -783,10 +971,34 @@ class StageApp {
         this.rpcFilter,
         (next) => {
           this.rpcFilter = next;
-          this.renderActiveDrawer();
+          this.renderActiveDrawer(true);
         },
         actions
       );
+    } else if (this.activeTab === "probe") {
+      if (!forceRebuild && this.lastRenderedProbeSha === this.sim.trace_sha256) {
+        return;
+      }
+      const report =
+        this.cachedProbe &&
+        this.cachedProbe.traceSha256 === this.sim.trace_sha256 &&
+        this.cachedProbe.targetNode === this.probeTargetNode &&
+        this.cachedProbe.driftBoundMilli === this.probeDriftBoundMilli
+          ? this.cachedProbe.report
+          : null;
+      renderReadProbeDrawer(
+        mustEl("panel-probe"),
+        this.spec,
+        this.probeTargetNode,
+        this.probeDriftBoundMilli,
+        report,
+        (node, bound) => {
+          this.probeTargetNode = node;
+          this.probeDriftBoundMilli = bound;
+        },
+        actions
+      );
+      this.lastRenderedProbeSha = this.sim.trace_sha256;
     } else {
       let hash = "";
       try {
@@ -795,7 +1007,31 @@ class StageApp {
         hash = "(exceeds 4096 B URL cap)";
       }
       const fullUrl = `${window.location.origin}${window.location.pathname}${hash}`;
-      renderMethodDrawer(mustEl("panel-method"), this.sim, this.engine.meta, fullUrl, actions);
+      const panel = mustEl("panel-method");
+      if (!forceRebuild && this.lastRenderedMethodSha === this.sim.trace_sha256) {
+        patchMethodSeedUrl(panel, fullUrl);
+        return;
+      }
+      const verification =
+        this.cachedBundleVerify && this.cachedBundleVerify.traceSha256 === this.sim.trace_sha256
+          ? {
+              verified: this.cachedBundleVerify.verified,
+              summary: this.cachedBundleVerify.summary,
+            }
+          : null;
+      renderMethodDrawer(
+        panel,
+        this.sim,
+        this.engine.meta,
+        fullUrl,
+        {
+          exportedJson: this.exportedBundleJson,
+          draftText: this.bundleDraftText,
+          verification,
+        },
+        actions
+      );
+      this.lastRenderedMethodSha = this.sim.trace_sha256;
     }
   }
 }

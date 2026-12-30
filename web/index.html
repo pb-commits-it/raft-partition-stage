@@ -49,9 +49,9 @@
               <button id="toggle-prevote" class="btn btn-sm guard-toggle" type="button" aria-pressed="false">PreVote</button>
               <button id="toggle-checkquorum" class="btn btn-sm guard-toggle" type="button" aria-pressed="false">CheckQuorum</button>
               <div class="rm-segmented" role="group" aria-label="Client read mode">
-                <button class="seg-btn" type="button" data-rm="StaleLocal" aria-pressed="false">Stale</button>
-                <button class="seg-btn" type="button" data-rm="LeaseRead" aria-pressed="false">Lease</button>
-                <button class="seg-btn" type="button" data-rm="ReadIndex" aria-pressed="true">ReadIndex</button>
+                <button class="seg-btn" type="button" data-rm="StaleLocal" aria-pressed="false" title="StaleLocal: serves local KV immediately without quorum check">Stale</button>
+                <button class="seg-btn" type="button" data-rm="LeaseRead" aria-pressed="false" title="LeaseRead: local reads under leader lease (requires bounded clock drift &amp; no leadership transfer in progress)">Lease</button>
+                <button class="seg-btn" type="button" data-rm="ReadIndex" aria-pressed="true" title="ReadIndex: quorum-confirmed linearizable reads immune to clock skew">ReadIndex</button>
               </div>
             </div>
           </div>
@@ -136,12 +136,14 @@
           <button id="tab-lin" class="tab-btn" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="panel-lin">1 · Linearizability &amp; Faults</button>
           <button id="tab-logs" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-logs">2 · Logs &amp; Joint Quorum</button>
           <button id="tab-rpcs" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-rpcs">3 · RPC Packet Trace</button>
-          <button id="tab-method" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-method">4 · Invariants, URL &amp; Method</button>
+          <button id="tab-probe" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-probe">4 · Clock-Drift Probe</button>
+          <button id="tab-method" class="tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="panel-method">5 · Invariants, Bundles &amp; Method</button>
         </div>
 
         <div id="panel-lin" class="drawer-panel" role="tabpanel" aria-labelledby="tab-lin"></div>
         <div id="panel-logs" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-logs"></div>
         <div id="panel-rpcs" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-rpcs"></div>
+        <div id="panel-probe" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-probe"></div>
         <div id="panel-method" class="drawer-panel is-hidden" role="tabpanel" aria-labelledby="tab-method"></div>
       </section>
     </main>

@@ -4,6 +4,8 @@ import {
   type ClientOpRecord,
   type Command,
   type MessageTrace,
+  type ReadProbeOutcome,
+  type ReadProbeReport,
   type RunResponse,
   type ScenarioSpec,
   type TickDetail,
@@ -54,18 +56,66 @@ function fmtCommand(cmd: Command): string {
   return `C_{${cmd.ConfigFinal.voters.map(nodeLabel).join("")}}`;
 }
 
+function outcomeTone(outcome: ReadProbeOutcome): "ok" | "alert" | "muted" {
+  switch (outcome) {
+    case "ServedStale":
+    case "ServedOtherViolation":
+      return "alert";
+    case "ServedLinearizable":
+    case "AbortedLeaseExpired":
+    case "AbortedNotLeader":
+      return "ok";
+    default:
+      return "muted";
+  }
+}
+
+function outcomeShort(outcome: ReadProbeOutcome): string {
+  switch (outcome) {
+    case "ServedLinearizable":
+      return "LIN";
+    case "ServedStale":
+      return "STALE";
+    case "ServedOtherViolation":
+      return "VIOL";
+    case "RejectedNotLeader":
+      return "NO-LDR";
+    case "AbortedLeaseExpired":
+      return "EXP";
+    case "AbortedNotLeader":
+      return "ABT";
+    case "PendingNeverServed":
+      return "PEND";
+    case "NoReadObserved":
+      return "NONE";
+  }
+}
+
 export interface DrawerActions {
   onInjectPut(target: number | null, key: string, value: number): void;
   onInjectGet(target: number | null, key: string): void;
   onInjectClockSlow(node: number, rateMilli: number): void;
   onToggleCrash(node: number, currentlyCrashed: boolean): void;
+  onInjectSnapshot(node: number): void;
+  onInjectTransfer(target: number): void;
   onProposeJoint(newVoters: number[]): void;
   onDropPacket(sendTick: number, msgId: number): void;
+  onRunProbe(targetNode: number, driftBoundMilli: number): void;
   onApplySeedUrl(rawUrl: string): void;
   onCopyJson(): void;
+  onExportBundle(): void;
+  onDownloadBundle(): void;
+  onImportBundle(rawJson: string): void;
+  onBundleDraftChange(text: string): void;
 }
 
-export type RpcFilter = "all" | "inflight" | "dropped" | "votes";
+export type RpcFilter = "all" | "inflight" | "dropped" | "votes" | "snapshots";
+
+export interface MethodBundleState {
+  exportedJson: string;
+  draftText: string;
+  verification: { verified: boolean; summary: string } | null;
+}
 
 export function renderLinearizabilityDrawer(
   panel: HTMLElement,
@@ -86,7 +136,7 @@ export function renderLinearizabilityDrawer(
   sub.className = "drawer-sub";
   sub.textContent =
     sim.linearizability.violation?.explanation ??
-    `Exact per-key bitset-DFS verified ${sim.linearizability.checked_ops} client operation(s) across ${sim.linearizability.keys_checked} register key(s) in ${sim.linearizability.states_explored} DFS states.`;
+    `Exact per-key bitset-DFS verified ${sim.linearizability.checked_ops} client operation(s) across ${sim.linearizability.keys_checked} register key(s) in ${sim.linearizability.states_explored} DFS states. LeaseRead requires bounded drift & no leadership transfer in progress.`;
   titleWrap.appendChild(h);
   titleWrap.appendChild(sub);
 
@@ -243,12 +293,13 @@ export function renderLinearizabilityDrawer(
   inVal.type = "number";
   inVal.value = "3";
 
+  const atEventCap = sim.spec.events.length >= 128;
+
   const btnPut = document.createElement("button");
   btnPut.id = "btn-inj-put";
   btnPut.type = "button";
   btnPut.className = "btn btn-sm";
   btnPut.textContent = "Inject PUT";
-  const atEventCap = sim.spec.events.length >= 128;
   btnPut.disabled = atEventCap;
   btnPut.addEventListener("click", () => {
     const target = selNode.value === "auto" ? null : Number(selNode.value);
@@ -276,6 +327,14 @@ export function renderLinearizabilityDrawer(
     return leaders[0]?.id ?? 0;
   };
 
+  const resolveAutoTransferTarget = (): number => {
+    const leaderId = resolveAutoLeaderId();
+    const leaderNode = detail.nodes[leaderId] ?? detail.nodes[0];
+    const voters = Array.from(new Set([...leaderNode.config.c_old, ...(leaderNode.config.c_new ?? [])]));
+    const candidate = voters.find((v) => v !== leaderId && !detail.nodes[v]?.crashed);
+    return candidate ?? (leaderId + 1) % sim.spec.node_count;
+  };
+
   const btnSlow = document.createElement("button");
   btnSlow.id = "btn-inj-clock";
   btnSlow.type = "button";
@@ -300,7 +359,42 @@ export function renderLinearizabilityDrawer(
     actions.onToggleCrash(n, crashed);
   });
 
-  row.append(lblNode, selNode, lblKey, inKey, lblVal, inVal, btnPut, btnGet, btnSlow, btnCrash);
+  const btnSnap = document.createElement("button");
+  btnSnap.id = "btn-inj-snap";
+  btnSnap.type = "button";
+  btnSnap.className = "btn btn-sm";
+  btnSnap.textContent = "Snapshot";
+  btnSnap.disabled = atEventCap;
+  btnSnap.addEventListener("click", () => {
+    const n = selNode.value === "auto" ? resolveAutoLeaderId() : Number(selNode.value);
+    actions.onInjectSnapshot(n);
+  });
+
+  const btnTransfer = document.createElement("button");
+  btnTransfer.id = "btn-inj-transfer";
+  btnTransfer.type = "button";
+  btnTransfer.className = "btn btn-sm";
+  btnTransfer.textContent = "Transfer Leader";
+  btnTransfer.disabled = atEventCap;
+  btnTransfer.addEventListener("click", () => {
+    const target = selNode.value === "auto" ? resolveAutoTransferTarget() : Number(selNode.value);
+    actions.onInjectTransfer(target);
+  });
+
+  row.append(
+    lblNode,
+    selNode,
+    lblKey,
+    inKey,
+    lblVal,
+    inVal,
+    btnPut,
+    btnGet,
+    btnSlow,
+    btnCrash,
+    btnSnap,
+    btnTransfer
+  );
   injBox.appendChild(row);
   panel.appendChild(injBox);
 }
@@ -318,11 +412,11 @@ export function renderLogsDrawer(
   hdr.className = "drawer-hdr";
   const titleWrap = document.createElement("div");
   const h = document.createElement("h2");
-  h.textContent = `Replicated Logs, Figure 8 & Joint Consensus @ Tick ${scrubTick}`;
+  h.textContent = `Replicated Logs, Snapshots & Joint Consensus @ Tick ${scrubTick}`;
   const sub = document.createElement("p");
   sub.className = "drawer-sub";
   sub.textContent =
-    "Solid tiles are committed (index ≤ commitIndex); dashed tiles are uncommitted. Leaders never directly commit prior-term entries (Ongaro §5.4.2).";
+    "Snapshot tiles mark compacted persistent prefixes; solid tiles are committed (index ≤ commitIndex); dashed tiles are uncommitted (Ongaro §5.4.2 & §7).";
   titleWrap.append(h, sub);
   hdr.appendChild(titleWrap);
   panel.appendChild(hdr);
@@ -358,6 +452,20 @@ export function renderLogsDrawer(
     btnJoint.addEventListener("click", () => actions.onProposeJoint([2, 3, 4]));
     qRow.appendChild(btnJoint);
   }
+
+  const transferVoters = Array.from(new Set([...cfg.c_old, ...(cfg.c_new ?? [])]));
+  const transferTarget =
+    transferVoters.find((v) => v !== activeLeader.id && !detail.nodes[v]?.crashed) ??
+    (activeLeader.id + 1) % spec.node_count;
+  const btnLogsTransfer = document.createElement("button");
+  btnLogsTransfer.id = "btn-logs-transfer";
+  btnLogsTransfer.type = "button";
+  btnLogsTransfer.className = "btn btn-sm";
+  btnLogsTransfer.textContent = `Transfer Leader → ${nodeLabel(transferTarget)}`;
+  btnLogsTransfer.disabled = spec.events.length >= 128;
+  btnLogsTransfer.addEventListener("click", () => actions.onInjectTransfer(transferTarget));
+  qRow.appendChild(btnLogsTransfer);
+
   qBox.appendChild(qRow);
   panel.appendChild(qBox);
 
@@ -375,12 +483,19 @@ export function renderLogsDrawer(
     const kvPairs = Object.entries(n.kv_store)
       .map(([k, v]) => `${k}=${v}`)
       .join(" ");
-    meta.textContent = `${nodeLabel(n.id)} · ${n.crashed ? "CRASHED" : roleShort(n.role)} T${n.current_term} · c=${n.commit_index} a=${n.last_applied}${kvPairs ? ` · {${kvPairs}}` : ""}`;
+    const snapMeta = n.snapshot_last_index > 0 ? ` · snap≤${n.snapshot_last_index}` : "";
+    meta.textContent = `${nodeLabel(n.id)} · ${n.crashed ? "CRASHED" : roleShort(n.role)} T${n.current_term} · c=${n.commit_index} a=${n.last_applied}${snapMeta}${kvPairs ? ` · {${kvPairs}}` : ""}`;
     row.appendChild(meta);
 
     const strip = document.createElement("div");
     strip.className = "log-strip";
-    if (n.log.length === 0) {
+    if (n.snapshot_last_index > 0) {
+      const snapTile = document.createElement("span");
+      snapTile.className = "log-tile snapshot mono";
+      snapTile.textContent = `[SNAP ≤ ${n.snapshot_last_index} · T${n.snapshot_last_term} · ${n.snapshot_kv_count} keys]`;
+      strip.appendChild(snapTile);
+    }
+    if (n.log.length === 0 && n.snapshot_last_index === 0) {
       const empty = document.createElement("span");
       empty.className = "log-empty mono";
       empty.textContent = "(empty log)";
@@ -424,20 +539,22 @@ export function renderRpcsDrawer(
   const sub = document.createElement("p");
   sub.id = "rpc-summary-bar";
   sub.className = "drawer-sub mono";
-  sub.textContent = `Total: ${sim.metrics.total_messages} · Delivered: ${sim.metrics.delivered_messages} · Cut: ${sim.metrics.dropped_by_link} · HB-filtered: ${sim.metrics.dropped_by_heartbeat_filter} · User dropped: ${sim.metrics.dropped_by_user}`;
+  sub.textContent = `Total: ${sim.metrics.total_messages} · Delivered: ${sim.metrics.delivered_messages} · Cut: ${sim.metrics.dropped_by_link} · HB-filtered: ${sim.metrics.dropped_by_heartbeat_filter} · User dropped: ${sim.metrics.dropped_by_user} · Snap chunks: ${sim.metrics.snapshot_chunks_sent}`;
   titleWrap.append(h, sub);
   hdr.appendChild(titleWrap);
 
   const filterBar = document.createElement("div");
   filterBar.className = "form-row";
-  const filters: Array<[RpcFilter, string]> = [
-    ["all", "Window (±15t)"],
-    ["inflight", "In-Flight @ Tick"],
-    ["dropped", "Dropped"],
-    ["votes", "Votes / PreVotes"],
+  const filters: Array<[RpcFilter, string, string]> = [
+    ["all", "Window (±15t)", "btn-rpc-filter-all"],
+    ["inflight", "In-Flight @ Tick", "btn-rpc-filter-inflight"],
+    ["dropped", "Dropped", "btn-rpc-filter-dropped"],
+    ["votes", "Votes / PreVotes", "btn-rpc-filter-votes"],
+    ["snapshots", "Snapshots", "btn-rpc-filter-snapshots"],
   ];
-  for (const [fk, flabel] of filters) {
+  for (const [fk, flabel, fid] of filters) {
     const b = document.createElement("button");
+    b.id = fid;
     b.type = "button";
     b.className = "btn btn-sm";
     b.setAttribute("aria-pressed", String(fk === filter));
@@ -460,6 +577,13 @@ export function renderRpcsDrawer(
     matching = matching.filter((m) => m.status.startsWith("Dropped"));
   } else if (filter === "votes") {
     matching = matching.filter((m) => m.kind.includes("Vote"));
+  } else if (filter === "snapshots") {
+    matching = matching.filter(
+      (m) =>
+        m.kind === "InstallSnapshot" ||
+        m.kind === "InstallSnapshotResp" ||
+        m.kind === "TimeoutNow"
+    );
   } else {
     matching = matching.filter((m) => Math.abs(m.send_tick - scrubTick) <= 15);
   }
@@ -503,10 +627,18 @@ export function renderRpcsDrawer(
     for (const m of rows) {
       const tr = document.createElement("tr");
       const detailBits: string[] = [];
+      if (m.chunk_index !== null && m.total_chunks !== null) {
+        detailBits.push(`chunk=${m.chunk_index + 1}/${m.total_chunks}`);
+      } else if (m.chunk_index !== null) {
+        detailBits.push(`chunk=${m.chunk_index + 1}`);
+      }
       if (m.entry_count > 0) detailBits.push(`entries=${m.entry_count}`);
       if (m.vote_granted !== null) detailBits.push(`granted=${m.vote_granted}`);
       if (m.success !== null) detailBits.push(`ok=${m.success}`);
       if (m.read_ctx !== null) detailBits.push(`read_ctx=${m.read_ctx}`);
+      if (m.reordered) detailBits.push("[REORD]");
+      if (m.duplicated) detailBits.push("[DUP]");
+      if (m.status === "DroppedByChunkFault") detailBits.push("[CHUNK-DROP]");
 
       const cells = [
         `#${m.msg_id}`,
@@ -543,11 +675,294 @@ export function renderRpcsDrawer(
   panel.appendChild(wrap);
 }
 
+export function renderReadProbeDrawer(
+  panel: HTMLElement,
+  spec: ScenarioSpec,
+  selectedNode: number,
+  selectedDriftBoundMilli: number,
+  report: ReadProbeReport | null,
+  onSelectChange: (targetNode: number, driftBoundMilli: number) => void,
+  actions: DrawerActions
+): void {
+  while (panel.firstChild) panel.removeChild(panel.firstChild);
+
+  const hdr = document.createElement("div");
+  hdr.className = "drawer-hdr";
+
+  const titleWrap = document.createElement("div");
+  const h = document.createElement("h2");
+  h.textContent = "ReadIndex vs LeaseRead Clock-Drift Anomaly Probe";
+  const sub = document.createElement("p");
+  sub.className = "drawer-sub";
+  sub.textContent =
+    "Sweeps relative clock drift between lease holder and voters (a voter running k× fast is equivalent to a leader running k× slow). LeaseRead requires bounded drift & no leadership transfer in progress.";
+  titleWrap.append(h, sub);
+
+  const badge = document.createElement("span");
+  badge.id = "probe-threshold-badge";
+  if (!report) {
+    badge.className = "status-pill";
+    badge.textContent = "Ready · Click Run Clock-Drift Probe";
+  } else if (report.critical_lease_break_rate_milli !== null) {
+    badge.className = "status-pill alert";
+    badge.textContent = `LeaseRead breaks at ≤ ${report.critical_lease_break_rate_milli} (${(report.clock_drift_bound_milli / 1000).toFixed(1)}×) · ReadIndex: ${report.read_index_always_linearizable ? "100% LIN" : "CHECK"}`;
+  } else {
+    badge.className = "status-pill ok";
+    badge.textContent = `No LeaseRead break (${(report.clock_drift_bound_milli / 1000).toFixed(1)}×) · ReadIndex: ${report.read_index_always_linearizable ? "100% LIN" : "CHECK"}`;
+  }
+  hdr.append(titleWrap, badge);
+  panel.appendChild(hdr);
+
+  // Controls Card
+  const ctrlCard = document.createElement("div");
+  ctrlCard.className = "card-box";
+  const formRow = document.createElement("div");
+  formRow.className = "form-row";
+
+  const lblNode = document.createElement("label");
+  lblNode.htmlFor = "probe-node";
+  lblNode.className = "mono small-lbl";
+  lblNode.textContent = "Target";
+  const selNode = document.createElement("select");
+  selNode.id = "probe-node";
+  selNode.className = "input-ctrl";
+  for (let i = 0; i < spec.node_count; i++) {
+    const o = document.createElement("option");
+    o.value = String(i);
+    o.textContent = `Node ${nodeLabel(i)}`;
+    selNode.appendChild(o);
+  }
+  selNode.value = String(Math.min(selectedNode, spec.node_count - 1));
+
+  const lblBound = document.createElement("label");
+  lblBound.htmlFor = "probe-drift-bound";
+  lblBound.className = "mono small-lbl";
+  lblBound.textContent = "Drift Bound";
+  const selBound = document.createElement("select");
+  selBound.id = "probe-drift-bound";
+  selBound.className = "input-ctrl";
+  for (const [val, lbl] of [
+    [1000, "1.0× (1000)"],
+    [1500, "1.5× (1500)"],
+    [2000, "2.0× (2000)"],
+  ] as const) {
+    const o = document.createElement("option");
+    o.value = String(val);
+    o.textContent = lbl;
+    selBound.appendChild(o);
+  }
+  selBound.value = String(selectedDriftBoundMilli);
+
+  selNode.addEventListener("change", () => {
+    onSelectChange(Number(selNode.value), Number(selBound.value));
+  });
+  selBound.addEventListener("change", () => {
+    onSelectChange(Number(selNode.value), Number(selBound.value));
+  });
+
+  const btnRun = document.createElement("button");
+  btnRun.id = "btn-run-probe";
+  btnRun.type = "button";
+  btnRun.className = "btn btn-sm";
+  btnRun.textContent = "Run Clock-Drift Probe";
+  btnRun.addEventListener("click", () => {
+    actions.onRunProbe(Number(selNode.value), Number(selBound.value));
+  });
+
+  formRow.append(lblNode, selNode, lblBound, selBound, btnRun);
+  ctrlCard.appendChild(formRow);
+  panel.appendChild(ctrlCard);
+
+  // Inline SVG phase-transition chart (never <img> or blob:)
+  const svgWrap = document.createElement("div");
+  svgWrap.className = "table-wrap";
+  svgWrap.tabIndex = 0;
+  svgWrap.setAttribute("role", "region");
+  svgWrap.setAttribute("aria-label", "Clock-drift read anomaly phase transition chart");
+
+  const svgW = 860;
+  const svgH = 156;
+  const svg = svgEl("svg", {
+    id: "drift-probe-svg",
+    class: "probe-svg",
+    viewBox: `0 0 ${svgW} ${svgH}`,
+    role: "img",
+    "aria-label": "Clock-drift sweep comparing StaleLocal, LeaseRead, and ReadIndex across calibrated clock rates",
+  });
+
+  if (!report || report.points.length === 0) {
+    const t = svgEl("text", { x: 24, y: 82, class: "probe-hdr-lbl" });
+    t.textContent =
+      "Press Run Clock-Drift Probe to execute the 12-rate StaleLocal / LeaseRead / ReadIndex sweep deterministically in WASM.";
+    svg.appendChild(t);
+  } else {
+    const padL = 104;
+    const padR = 16;
+    const padT = 26;
+    const rowH = 34;
+    const plotW = svgW - padL - padR;
+    const colW = plotW / report.points.length;
+
+    const modeRows: Array<{ label: string; pick: (idx: number) => ReadProbeOutcome }> = [
+      { label: "StaleLocal", pick: (i) => report.points[i].stale_local_outcome },
+      { label: "LeaseRead", pick: (i) => report.points[i].lease_read_outcome },
+      { label: "ReadIndex", pick: (i) => report.points[i].read_index_outcome },
+    ];
+
+    modeRows.forEach((mr, rIdx) => {
+      const y = padT + rIdx * rowH;
+      const lbl = svgEl("text", { x: padL - 8, y: y + 20, "text-anchor": "end", class: "probe-hdr-lbl" });
+      lbl.textContent = mr.label;
+      svg.appendChild(lbl);
+
+      report.points.forEach((pt, cIdx) => {
+        const x = padL + cIdx * colW;
+        const outcome = mr.pick(cIdx);
+        const tone = outcomeTone(outcome);
+        const cls =
+          tone === "alert" ? "probe-cell-alert" : tone === "ok" ? "probe-cell-ok" : "probe-cell-muted";
+        svg.appendChild(
+          svgEl("rect", {
+            x: (x + 2).toFixed(1),
+            y: (y + 3).toFixed(1),
+            width: Math.max(8, colW - 4).toFixed(1),
+            height: rowH - 8,
+            rx: 2,
+            class: cls,
+          })
+        );
+        const cellTxt = svgEl("text", {
+          x: (x + colW / 2).toFixed(1),
+          y: (y + 20).toFixed(1),
+          "text-anchor": "middle",
+          class: "probe-lbl",
+        });
+        cellTxt.textContent = outcomeShort(outcome);
+        svg.appendChild(cellTxt);
+
+        if (rIdx === 0) {
+          const rateTxt = svgEl("text", {
+            x: (x + colW / 2).toFixed(1),
+            y: padT - 7,
+            "text-anchor": "middle",
+            class: "probe-lbl",
+          });
+          rateTxt.textContent = String(pt.rate_milli);
+          svg.appendChild(rateTxt);
+        }
+      });
+    });
+
+    if (report.critical_lease_break_rate_milli !== null) {
+      const brkIdx = report.points.findIndex((p) => p.rate_milli === report.critical_lease_break_rate_milli);
+      if (brkIdx >= 0) {
+        const bx = padL + brkIdx * colW;
+        svg.appendChild(
+          svgEl("line", {
+            x1: bx.toFixed(1),
+            y1: padT - 18,
+            x2: bx.toFixed(1),
+            y2: padT + 3 * rowH + 6,
+            class: "probe-break-line",
+          })
+        );
+      }
+    }
+
+    const foot = svgEl("text", {
+      x: padL,
+      y: svgH - 8,
+      class: "probe-lbl",
+    });
+    foot.textContent = `Probe SHA-256: ${report.probe_sha256.slice(0, 24)}… · Target: Node ${nodeLabel(report.target_node)} @ t=${report.fault_tick} · Safety: ${report.all_safety_passed ? "PASS" : "FAIL"}`;
+    svg.appendChild(foot);
+  }
+
+  svgWrap.appendChild(svg);
+  panel.appendChild(svgWrap);
+
+  // Per-rate Outcome Table
+  if (report && report.points.length > 0) {
+    const tblWrap = document.createElement("div");
+    tblWrap.className = "table-wrap";
+    tblWrap.tabIndex = 0;
+    tblWrap.setAttribute("role", "region");
+    tblWrap.setAttribute("aria-label", "Clock-drift probe per-rate outcomes table");
+    const tbl = document.createElement("table");
+    tbl.id = "probe-table";
+    tbl.className = "data-table";
+
+    const thead = document.createElement("thead");
+    const trH = document.createElement("tr");
+    for (const c of [
+      "Clock Rate",
+      "Eff. Lease",
+      "StaleLocal",
+      "LeaseRead",
+      "ReadIndex",
+      "Evidence",
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = c;
+      trH.appendChild(th);
+    }
+    thead.appendChild(trH);
+    tbl.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const pt of report.points) {
+      const tr = document.createElement("tr");
+
+      const tdRate = document.createElement("td");
+      tdRate.textContent = `${pt.rate_milli} (${(pt.rate_milli / 1000).toFixed(3)}×)`;
+      const tdLease = document.createElement("td");
+      tdLease.textContent = `${(pt.effective_lease_milli / 1000).toFixed(1)}t`;
+
+      const makeOutcomeTd = (outcome: ReadProbeOutcome): HTMLTableCellElement => {
+        const td = document.createElement("td");
+        const tag = document.createElement("span");
+        tag.className = `outcome-tag ${outcomeTone(outcome)}`;
+        tag.textContent = outcome;
+        td.appendChild(tag);
+        return td;
+      };
+
+      const tdEv = document.createElement("td");
+      const bits: string[] = [];
+      if (pt.lease_read_stale_value !== null) bits.push(`stale=${pt.lease_read_stale_value}`);
+      if (pt.offending_op_id !== null) bits.push(`op=#${pt.offending_op_id}`);
+      if (pt.read_index_latency_ticks !== null) bits.push(`RI=${pt.read_index_latency_ticks}t`);
+      tdEv.textContent = bits.join(" · ") || "—";
+
+      tr.append(
+        tdRate,
+        tdLease,
+        makeOutcomeTd(pt.stale_local_outcome),
+        makeOutcomeTd(pt.lease_read_outcome),
+        makeOutcomeTd(pt.read_index_outcome),
+        tdEv
+      );
+      tbody.appendChild(tr);
+    }
+    tbl.appendChild(tbody);
+    tblWrap.appendChild(tbl);
+    panel.appendChild(tblWrap);
+  }
+}
+
+export function patchMethodSeedUrl(panel: HTMLElement, seedUrl: string): void {
+  const box = panel.querySelector("#seed-url-box");
+  if (box) {
+    box.textContent = seedUrl;
+  }
+}
+
 export function renderMethodDrawer(
   panel: HTMLElement,
   sim: RunResponse,
   meta: WasmBundleMeta,
   seedUrl: string,
+  bundleState: MethodBundleState,
   actions: DrawerActions
 ): void {
   while (panel.firstChild) panel.removeChild(panel.firstChild);
@@ -555,7 +970,7 @@ export function renderMethodDrawer(
   const hdr = document.createElement("div");
   hdr.className = "drawer-hdr";
   const hTop = document.createElement("h2");
-  hTop.textContent = "Safety Invariants, Deterministic Seed URL & Offline Telemetry";
+  hTop.textContent = "Safety Invariants, Trace Bundles, Seed URL & Offline Telemetry";
   hdr.appendChild(hTop);
   panel.appendChild(hdr);
 
@@ -666,8 +1081,12 @@ export function renderMethodDrawer(
   telTable.id = "telemetry-table";
   telTable.className = "data-table";
   const tBody = document.createElement("tbody");
+  const optNote = meta.wasmOptApplied ? "wasm-opt -Oz" : "rustc -Oz/LTO";
   const telRows: Array<[string, string]> = [
-    ["Standalone .wasm (raw)", `${meta.wasmRawBytes.toLocaleString()} B (${fmtKiB(meta.wasmRawBytes)})`],
+    [
+      "Standalone .wasm (raw)",
+      `${meta.wasmRawBytes.toLocaleString()} B (${fmtKiB(meta.wasmRawBytes)}, ${optNote})`,
+    ],
     ["Standalone .wasm (gzip / brotli)", `${fmtKiB(meta.wasmGzipBytes)} gzip · ${fmtKiB(meta.wasmBrotliBytes)} brotli`],
     ["Embedded raft-wasm.js (raw)", `${meta.embeddedJsBytes.toLocaleString()} B (${fmtKiB(meta.embeddedJsBytes)})`],
     ["Embedded raft-wasm.js (gzip / brotli)", `${fmtKiB(meta.embeddedJsGzipBytes)} gzip · ${fmtKiB(meta.embeddedJsBrotliBytes)} brotli`],
@@ -688,4 +1107,78 @@ export function renderMethodDrawer(
 
   grid.append(invCard, metaCard);
   panel.appendChild(grid);
+
+  // 3. Deterministic Trace Bundle v2 Export / Import & Verification Card
+  const bundleCard = document.createElement("div");
+  bundleCard.className = "card-box bundle-card";
+
+  const bHdr = document.createElement("div");
+  bHdr.className = "drawer-hdr";
+  const h3 = document.createElement("h3");
+  h3.textContent = "Deterministic Scenario Trace Bundle (v2 JSON · CLI Parity)";
+  const verBadge = document.createElement("span");
+  verBadge.id = "bundle-verify-badge";
+  if (bundleState.verification) {
+    verBadge.className = bundleState.verification.verified ? "status-pill ok" : "status-pill alert";
+    verBadge.textContent = bundleState.verification.summary;
+  } else {
+    verBadge.className = "status-pill";
+    verBadge.textContent = "READY · Schema v2";
+  }
+  bHdr.append(h3, verBadge);
+  bundleCard.appendChild(bHdr);
+
+  const bActions = document.createElement("div");
+  bActions.className = "form-row";
+  const btnExport = document.createElement("button");
+  btnExport.id = "btn-export-bundle";
+  btnExport.type = "button";
+  btnExport.className = "btn btn-sm";
+  btnExport.textContent = "Export Bundle v2";
+  btnExport.addEventListener("click", () => actions.onExportBundle());
+
+  const btnDownload = document.createElement("button");
+  btnDownload.id = "btn-download-bundle";
+  btnDownload.type = "button";
+  btnDownload.className = "btn btn-sm";
+  btnDownload.textContent = "Download JSON";
+  btnDownload.addEventListener("click", () => actions.onDownloadBundle());
+
+  bActions.append(btnExport, btnDownload);
+  bundleCard.appendChild(bActions);
+
+  const bundleBox = document.createElement("div");
+  bundleBox.id = "trace-bundle-box";
+  bundleBox.className = "bundle-box";
+  bundleBox.textContent =
+    bundleState.exportedJson || "Click Export Bundle v2 to generate a canonical verifiable trace bundle.";
+  bundleCard.appendChild(bundleBox);
+
+  const importLbl = document.createElement("label");
+  importLbl.htmlFor = "trace-bundle-input";
+  importLbl.className = "mono small-lbl";
+  importLbl.textContent = "Paste Trace Bundle v2 JSON (≤ 128 KiB) to verify and replay";
+  bundleCard.appendChild(importLbl);
+
+  const ta = document.createElement("textarea");
+  ta.id = "trace-bundle-input";
+  ta.className = "bundle-textarea top-gap";
+  ta.rows = 3;
+  ta.placeholder = '{"schema_version":2,"spec":...}';
+  ta.value = bundleState.draftText;
+  ta.addEventListener("input", () => actions.onBundleDraftChange(ta.value));
+  bundleCard.appendChild(ta);
+
+  const importRow = document.createElement("div");
+  importRow.className = "form-row top-gap";
+  const btnImport = document.createElement("button");
+  btnImport.id = "btn-import-bundle";
+  btnImport.type = "button";
+  btnImport.className = "btn btn-sm";
+  btnImport.textContent = "Verify & Import Bundle";
+  btnImport.addEventListener("click", () => actions.onImportBundle(ta.value));
+  importRow.appendChild(btnImport);
+  bundleCard.appendChild(importRow);
+
+  panel.appendChild(bundleCard);
 }

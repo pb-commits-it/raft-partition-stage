@@ -71,6 +71,14 @@ function shortKind(m: MessageTrace): string {
       return `HB T${m.term}`;
     case "AppendResp":
       return m.success ? `OK` : `NO`;
+    case "InstallSnapshot":
+      return m.chunk_index !== null && m.total_chunks !== null
+        ? `IS ${m.chunk_index + 1}/${m.total_chunks}`
+        : `IS`;
+    case "InstallSnapshotResp":
+      return m.success ? `IS✓` : `IS✕`;
+    case "TimeoutNow":
+      return `TN`;
     default:
       return m.kind.slice(0, 4);
   }
@@ -190,15 +198,16 @@ export function renderTopologyAndStrip(
         : n.role === "Candidate" || n.role === "PreCandidate"
           ? "ns-pill candidate"
           : "ns-pill";
+    const snapSuffix = !n.crashed && n.snapshot_last_index > 0 ? ` · snap=${n.snapshot_last_index}` : "";
     const extra = n.crashed
       ? "CRASHED"
       : n.clock_rate_milli !== 1000
-        ? `${roleShort(n.role)} T${n.current_term} · ${(n.clock_rate_milli / 1000).toFixed(2)}×clk`
+        ? `${roleShort(n.role)} T${n.current_term} · ${(n.clock_rate_milli / 1000).toFixed(2)}×clk${snapSuffix}`
         : n.is_learner
-          ? `LRN T${n.current_term} · c=${n.commit_index}`
+          ? `LRN T${n.current_term} · c=${n.commit_index}${snapSuffix}`
           : n.is_joint
-            ? `${roleShort(n.role)} T${n.current_term} · JOINT`
-            : `${roleShort(n.role)} T${n.current_term} · c=${n.commit_index}`;
+            ? `${roleShort(n.role)} T${n.current_term} · JOINT${snapSuffix}`
+            : `${roleShort(n.role)} T${n.current_term} · c=${n.commit_index}${snapSuffix}`;
     pill.textContent = `${nodeLabel(n.id)}: ${extra}`;
     stripEl.appendChild(pill);
   }

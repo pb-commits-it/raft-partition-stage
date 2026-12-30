@@ -215,7 +215,24 @@ h3 { font-family: var(--mono); font-weight: 600; font-size: 12px; text-transform
 .log-tile.committed { border-color: var(--cy-ink); background: var(--cy-soft); color: var(--cy-ink); font-weight: 600; }
 .log-tile.uncommitted { border-style: dashed; color: var(--ink-2); }
 .log-tile.fig8 { border-color: var(--verm); border-style: dashed; background: var(--verm-soft); color: var(--verm-ink); font-weight: 600; }
+.log-tile.snapshot { border-color: var(--ink); border-width: 1.5px; background: var(--paper-lo); color: var(--ink); font-weight: 600; }
 .log-empty { font-size: 11.5px; color: var(--ink-3); }
+
+/* Clock-Drift Probe & Trace Bundle Views */
+.probe-svg { width: 100%; min-width: 620px; height: auto; display: block; background: var(--paper); border: 1px solid var(--rule-soft); margin: 8px 0 10px; }
+.probe-cell-ok { fill: var(--cy-soft); stroke: var(--cy-ink); stroke-width: 1.2; }
+.probe-cell-alert { fill: var(--verm-soft); stroke: var(--verm); stroke-width: 1.6; }
+.probe-cell-muted { fill: var(--paper-lo); stroke: var(--rule); stroke-width: 1; }
+.probe-break-line { stroke: var(--verm); stroke-width: 2; stroke-dasharray: 4 3; }
+.probe-lbl { font-family: var(--mono); font-size: 10px; fill: var(--ink); }
+.probe-hdr-lbl { font-family: var(--mono); font-size: 10.5px; font-weight: 600; fill: var(--ink-2); }
+.bundle-box { font-family: var(--mono); font-size: 11px; padding: 8px 10px; border: 1px solid var(--rule); background: var(--paper-hi); color: var(--ink); max-height: 140px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; margin: 6px 0; }
+.bundle-textarea { width: 100%; min-height: 76px; min-width: 44px; resize: vertical; font-family: var(--mono); font-size: 11.5px; padding: 8px 10px; border: 1px solid var(--rule); background: var(--paper-hi); color: var(--ink); }
+.bundle-card { margin-top: 12px; }
+.outcome-tag { display: inline-block; font-family: var(--mono); font-size: 10.5px; font-weight: 600; padding: 2px 6px; border: 1px solid var(--rule); }
+.outcome-tag.ok { border-color: var(--cy-ink); background: var(--cy-soft); color: var(--cy-ink); }
+.outcome-tag.alert { border-color: var(--verm); background: var(--verm-soft); color: var(--verm-ink); }
+.outcome-tag.muted { background: var(--paper-lo); color: var(--ink-2); }
 
 .foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 14px; padding-top: 12px; font-size: 11px; color: var(--ink-3); }
 

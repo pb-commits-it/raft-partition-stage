@@ -70,6 +70,7 @@ const VIEWPORTS = [
   [390, 844],
 ];
 const THEMES = ["light", "dark"];
+const TABS = ["tab-lin", "tab-logs", "tab-rpcs", "tab-probe", "tab-method"];
 
 try {
   const uiStates = [];
@@ -95,85 +96,98 @@ try {
         poll();
       })`);
       await evalJson("document.fonts.ready");
-      await new Promise((r) => setTimeout(r, 100));
-
-      const metrics = await evalJson(`(() => {
-        const controls = Array.from(document.querySelectorAll("button, a[href], select, input, [role='tab']"))
-          .filter((el) => {
-            if (el.classList.contains("skip")) return false;
-            const r = el.getBoundingClientRect();
-            const cs = getComputedStyle(el);
-            return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
-          });
-        const undersized = controls
-          .map((el) => {
-            const r = el.getBoundingClientRect();
-            return { tag: el.tagName, id: el.id || el.className, w: Math.round(r.width), h: Math.round(r.height) };
-          })
-          .filter((c) => c.h < 44 || c.w < 44);
-        const clipped = controls
-          .map((el) => {
-            const r = el.getBoundingClientRect();
-            return { tag: el.tagName, id: el.id || el.className, right: Math.round(r.right), vw: window.innerWidth };
-          })
-          .filter((c) => c.right > c.vw + 1);
-        const loadedFamilies = Array.from(new Set(
-          Array.from(document.fonts)
-            .filter((f) => f.status === "loaded")
-            .map((f) => f.family.replace(/^["']|["']$/g, ""))
-        )).sort();
-        const heroRect = document.getElementById("hero-plate").getBoundingClientRect();
-        const topoRect = document.getElementById("topo-svg").getBoundingClientRect();
-        const stripPill = document.querySelector("#node-strip .ns-pill");
-        const nodeStripFontPx = stripPill ? parseFloat(getComputedStyle(stripPill).fontSize) : 0;
-        const brandRect = document.querySelector(".topbar .brand").getBoundingClientRect();
-        const navRect = document.querySelector(".topbar .nav").getBoundingClientRect();
-        return {
-          overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-          topbarGapPx: Math.round(navRect.left - brandRect.right),
-          heroTop: Math.round(heroRect.top),
-          heroBottom: Math.round(heroRect.bottom),
-          topoBottom: Math.round(topoRect.bottom),
-          nodeStripFontPx,
-          fontsLoaded: Array.from(document.fonts).filter((f) => f.status === "loaded").length,
-          loadedFamilies,
-          undersized,
-          clipped,
-        };
-      })()`);
+      await new Promise((r) => setTimeout(r, 80));
 
       await evalJson(`(() => { ${axeSrc}; return true; })()`);
-      const axe = await evalJson(`axe.run(document).then((r) => ({
-        violations: r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, help: v.help }))
-      }))`);
 
-      assert.equal(metrics.overflowPx, 0, `${w}x${h} ${theme}: overflowPx=${metrics.overflowPx}`);
-      assert.ok(metrics.topbarGapPx >= 4, `${w}x${h} ${theme}: topbar brand/nav overlap (gap=${metrics.topbarGapPx}px)`);
-      assert.equal(consoleErrors.length, 0, `${w}x${h} ${theme}: consoleErrors=${JSON.stringify(consoleErrors)}`);
-      assert.equal(extReqs.length, 0, `${w}x${h} ${theme}: extReqs=${JSON.stringify(extReqs)}`);
-      assert.equal(fetchReqs.length, 0, `${w}x${h} ${theme}: fetchReqs=${JSON.stringify(fetchReqs)}`);
-      assert.equal(axe.violations.length, 0, `${w}x${h} ${theme}: axe=${JSON.stringify(axe.violations)}`);
-      assert.equal(metrics.undersized.length, 0, `${w}x${h} ${theme}: <44px=${JSON.stringify(metrics.undersized)}`);
-      assert.equal(metrics.clipped.length, 0, `${w}x${h} ${theme}: clipped=${JSON.stringify(metrics.clipped)}`);
-      assert.ok(metrics.nodeStripFontPx >= 12, `${w}x${h} ${theme}: nodeStripFontPx=${metrics.nodeStripFontPx} < 12`);
-      for (const fam of ["IBM Plex Mono", "Instrument Serif", "Inter Tight"]) {
-        assert.ok(
-          metrics.loadedFamilies.includes(fam),
-          `${w}x${h} ${theme}: missing font ${fam} (loaded=${JSON.stringify(metrics.loadedFamilies)})`
-        );
-      }
-      if (w === 1440 && h === 900) {
-        assert.ok(metrics.heroBottom <= 900, `1440x900 ${theme}: heroBottom=${metrics.heroBottom} > 900`);
-      }
-      if (w === 390 && h === 844) {
-        assert.ok(metrics.topoBottom <= 920, `390x844 ${theme}: topoBottom=${metrics.topoBottom}`);
+      let baseMetrics = null;
+      const tabSummaries = [];
+
+      for (const tabId of TABS) {
+        await evalJson(`document.getElementById(${JSON.stringify(tabId)}).click(); true`);
+        const metrics = await evalJson(`(() => {
+          const controls = Array.from(document.querySelectorAll("button, a[href], select, input, textarea, [role='tab']"))
+            .filter((el) => {
+              if (el.classList.contains("skip")) return false;
+              const r = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && cs.display !== "none";
+            });
+          const undersized = controls
+            .map((el) => {
+              const r = el.getBoundingClientRect();
+              return { tag: el.tagName, id: el.id || el.className, w: Math.round(r.width), h: Math.round(r.height) };
+            })
+            .filter((c) => c.h < 44 || c.w < 44);
+          const clipped = controls
+            .map((el) => {
+              const scrollWrap = el.closest(".table-wrap");
+              const r = scrollWrap ? scrollWrap.getBoundingClientRect() : el.getBoundingClientRect();
+              return { tag: el.tagName, id: el.id || el.className, right: Math.round(r.right), vw: window.innerWidth };
+            })
+            .filter((c) => c.right > c.vw + 1);
+          const loadedFamilies = Array.from(new Set(
+            Array.from(document.fonts)
+              .filter((f) => f.status === "loaded")
+              .map((f) => f.family.replace(/^["']|["']$/g, ""))
+          )).sort();
+          const heroRect = document.getElementById("hero-plate").getBoundingClientRect();
+          const topoRect = document.getElementById("topo-svg").getBoundingClientRect();
+          const stripPill = document.querySelector("#node-strip .ns-pill");
+          const nodeStripFontPx = stripPill ? parseFloat(getComputedStyle(stripPill).fontSize) : 0;
+          const brandRect = document.querySelector(".topbar .brand").getBoundingClientRect();
+          const navRect = document.querySelector(".topbar .nav").getBoundingClientRect();
+          return {
+            overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+            topbarGapPx: Math.round(navRect.left - brandRect.right),
+            heroTop: Math.round(heroRect.top),
+            heroBottom: Math.round(heroRect.bottom),
+            topoBottom: Math.round(topoRect.bottom),
+            nodeStripFontPx,
+            fontsLoaded: Array.from(document.fonts).filter((f) => f.status === "loaded").length,
+            loadedFamilies,
+            undersized,
+            clipped,
+          };
+        })()`);
+
+        const axe = await evalJson(`axe.run(document).then((r) => ({
+          violations: r.violations.map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.length, help: v.help }))
+        }))`);
+
+        assert.equal(metrics.overflowPx, 0, `${w}x${h} ${theme} ${tabId}: overflowPx=${metrics.overflowPx}`);
+        assert.ok(metrics.topbarGapPx >= 4, `${w}x${h} ${theme} ${tabId}: topbar gap=${metrics.topbarGapPx}px`);
+        assert.equal(consoleErrors.length, 0, `${w}x${h} ${theme} ${tabId}: consoleErrors=${JSON.stringify(consoleErrors)}`);
+        assert.equal(extReqs.length, 0, `${w}x${h} ${theme} ${tabId}: extReqs=${JSON.stringify(extReqs)}`);
+        assert.equal(fetchReqs.length, 0, `${w}x${h} ${theme} ${tabId}: fetchReqs=${JSON.stringify(fetchReqs)}`);
+        assert.equal(axe.violations.length, 0, `${w}x${h} ${theme} ${tabId}: axe=${JSON.stringify(axe.violations)}`);
+        assert.equal(metrics.undersized.length, 0, `${w}x${h} ${theme} ${tabId}: <44px=${JSON.stringify(metrics.undersized)}`);
+        assert.equal(metrics.clipped.length, 0, `${w}x${h} ${theme} ${tabId}: clipped=${JSON.stringify(metrics.clipped)}`);
+        assert.ok(metrics.nodeStripFontPx >= 12, `${w}x${h} ${theme} ${tabId}: nodeStripFontPx=${metrics.nodeStripFontPx} < 12`);
+        for (const fam of ["IBM Plex Mono", "Instrument Serif", "Inter Tight"]) {
+          assert.ok(
+            metrics.loadedFamilies.includes(fam),
+            `${w}x${h} ${theme} ${tabId}: missing font ${fam}`
+          );
+        }
+
+        if (tabId === "tab-lin") {
+          baseMetrics = metrics;
+          if (w === 1440 && h === 900) {
+            assert.ok(metrics.heroBottom <= 900, `1440x900 ${theme}: heroBottom=${metrics.heroBottom} > 900`);
+          }
+          if (w === 390 && h === 844) {
+            assert.ok(metrics.topoBottom <= 920, `390x844 ${theme}: topoBottom=${metrics.topoBottom}`);
+          }
+          if (SHOTS_DIR) {
+            const shot = await page.send("Page.captureScreenshot", { format: "png" });
+            fs.writeFileSync(path.join(SHOTS_DIR, `app-${theme}-${w}x${h}.png`), Buffer.from(shot.data, "base64"));
+          }
+        }
+        tabSummaries.push({ tabId, overflowPx: metrics.overflowPx, axe: axe.violations.length });
       }
 
-      if (SHOTS_DIR) {
-        const shot = await page.send("Page.captureScreenshot", { format: "png" });
-        fs.writeFileSync(path.join(SHOTS_DIR, `app-${theme}-${w}x${h}.png`), Buffer.from(shot.data, "base64"));
-      }
-      uiStates.push({ width: w, height: h, theme, ...metrics, axe: axe.violations.length });
+      uiStates.push({ width: w, height: h, theme, ...baseMetrics, tabsAudited: tabSummaries.length, tabSummaries });
     }
   }
 
@@ -231,7 +245,19 @@ try {
     plateChecks.push({ plate: name, ...svgStats });
   }
 
-  console.log(JSON.stringify({ status: "PASS", uiStatesCount: uiStates.length, plateChecks, uiStates }, null, 2));
+  console.log(
+    JSON.stringify(
+      {
+        status: "PASS",
+        uiStatesCount: uiStates.length,
+        totalTabViewsAudited: uiStates.reduce((acc, s) => acc + s.tabsAudited, 0),
+        plateChecks,
+        uiStates,
+      },
+      null,
+      2
+    )
+  );
 } finally {
   await close();
   server.close();

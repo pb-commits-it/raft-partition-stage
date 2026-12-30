@@ -1,14 +1,19 @@
 import type {
   PresetMetadata,
+  ReadProbeReport,
+  ReadProbeRequest,
+  ReplayVerification,
   RunResponse,
   ScenarioSpec,
   TickDetail,
+  TraceBundle,
   WasmBundleMeta,
 } from "./types.js";
 
 interface RaftWasmExports {
   memory: WebAssembly.Memory;
   raft_abi_version(): number;
+  raft_abi_minor_version?(): number;
   raft_alloc_input(len: number): number;
   raft_output_ptr(): number;
   raft_presets_json(): number;
@@ -16,6 +21,9 @@ interface RaftWasmExports {
   raft_get_tick_detail(tick: number): number;
   raft_encode_url(len: number): number;
   raft_decode_url(len: number): number;
+  raft_run_read_probe(len: number): number;
+  raft_export_trace_bundle(len: number): number;
+  raft_import_trace_bundle(len: number): number;
 }
 
 declare global {
@@ -175,5 +183,61 @@ export class RaftEngine {
       throw new Error(res.error ?? "Failed to decode URL");
     }
     return { spec: res.spec, tick: res.tick };
+  }
+
+  public abiMinorVersion(): number {
+    return this.withRecovery(() =>
+      typeof this.ex.raft_abi_minor_version === "function" ? this.ex.raft_abi_minor_version() >>> 0 : 0
+    );
+  }
+
+  public runReadProbe(req: ReadProbeRequest): ReadProbeReport {
+    const res = this.callJson<{ ok: boolean; report?: ReadProbeReport; error?: string }>(
+      () => (len: number) => this.ex.raft_run_read_probe(len),
+      req
+    );
+    if (!res.ok || !res.report) {
+      throw new Error(res.error ?? "Failed to run clock-drift read probe");
+    }
+    return res.report;
+  }
+
+  public exportTraceBundle(spec: ScenarioSpec, tick: number): { bundle: TraceBundle; bundle_json: string } {
+    const res = this.callJson<{
+      ok: boolean;
+      bundle?: TraceBundle;
+      bundle_json?: string;
+      error?: string;
+    }>(() => (len: number) => this.ex.raft_export_trace_bundle(len), { spec, tick });
+    if (!res.ok || !res.bundle || typeof res.bundle_json !== "string") {
+      throw new Error(res.error ?? "Failed to export trace bundle");
+    }
+    return { bundle: res.bundle, bundle_json: res.bundle_json };
+  }
+
+  /**
+   * Passes raw UTF-8 TraceBundle JSON bytes directly into WASM (128 KiB parity with CLI).
+   * Strictly verify-only: never mutates WASM `last_spec` or JS `lastGoodSpec`.
+   */
+  public importTraceBundle(rawJson: string): { verification: ReplayVerification; bundle: TraceBundle } {
+    const res = this.withRecovery(() => {
+      const bytes = this.enc.encode(rawJson);
+      const ptr = this.ex.raft_alloc_input(bytes.length) >>> 0;
+      if (ptr === 0) {
+        throw new Error("Trace bundle exceeds 128 KiB limit");
+      }
+      new Uint8Array(this.ex.memory.buffer, ptr, bytes.length).set(bytes);
+      const outLen = this.ex.raft_import_trace_bundle(bytes.length) >>> 0;
+      return this.readJson<{
+        ok: boolean;
+        verification?: ReplayVerification;
+        bundle?: TraceBundle;
+        error?: string;
+      }>(outLen);
+    });
+    if (!res.ok || !res.verification || !res.bundle) {
+      throw new Error(res.error ?? "Failed to parse trace bundle");
+    }
+    return { verification: res.verification, bundle: res.bundle };
   }
 }
