@@ -334,6 +334,27 @@ export interface ReadProbeReport {
   probe_sha256: string;
 }
 
+export interface TraceBundle {
+  schema_version: number;
+  engine_version: string;
+  scrub_tick: number;
+  spec: ScenarioSpec;
+  expected_trace_sha256: string;
+  expected_metrics: SimMetrics;
+  expected_safety: SafetyAudit;
+  expected_linearizability: "Linearizable" | "NonLinearizable" | "SearchBudgetExceeded";
+}
+
+export interface ReplayVerification {
+  verified: boolean;
+  schema_version: number;
+  expected_trace_sha256: string;
+  actual_trace_sha256: string;
+  safety_passed: boolean;
+  linearizability_status: "Linearizable" | "NonLinearizable" | "SearchBudgetExceeded";
+  mismatches: string[];
+}
+
 export const NODE_LABELS = ["A", "B", "C", "D", "E"] as const;
 
 export function nodeLabel(id: number): string {

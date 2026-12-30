@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -34,6 +35,14 @@ function readOutput(len) {
 
 function callWithJson(fn, obj) {
   const bytes = enc.encode(JSON.stringify(obj));
+  const inPtr = ex.raft_alloc_input(bytes.length) >>> 0;
+  assert.notEqual(inPtr, 0, "raft_alloc_input returned null pointer");
+  new Uint8Array(ex.memory.buffer, inPtr, bytes.length).set(bytes);
+  const outLen = fn(bytes.length) >>> 0;
+  return readOutput(outLen);
+}
+
+function callWithRawBytes(fn, bytes) {
   const inPtr = ex.raft_alloc_input(bytes.length) >>> 0;
   assert.notEqual(inPtr, 0, "raft_alloc_input returned null pointer");
   new Uint8Array(ex.memory.buffer, inPtr, bytes.length).set(bytes);
@@ -149,6 +158,83 @@ const afterProbeDetail = readOutput(ex.raft_get_tick_detail(50) >>> 0);
 assert.equal(afterProbeDetail.ok, true);
 assert.deepEqual(afterProbeDetail.detail, beforeProbeDetail.detail, "raft_run_read_probe mutated cached last_spec");
 
+// 4e. Bidirectional TraceBundle v2 parity (native CLI <-> WASM), malformed-input corpus, and state isolation
+const replayReleaseBin = path.join(targetDir, "release", "raft_replay");
+const replayDebugBin = path.join(targetDir, "debug", "raft_replay");
+const replayBin = fs.existsSync(replayReleaseBin) ? replayReleaseBin : replayDebugBin;
+assert.ok(fs.existsSync(replayBin), `Missing native raft_replay binary at ${replayReleaseBin} or ${replayDebugBin}`);
+
+// Direction 1: native raft_replay export -> WASM raft_import_trace_bundle (raw UTF-8 bytes)
+const nativeExportedJson = execFileSync(
+  replayBin,
+  ["export", "--preset", "snapshot-chunk-chaos", "--tick", "84"],
+  { encoding: "utf8" }
+);
+const wasmImported = callWithRawBytes(ex.raft_import_trace_bundle, enc.encode(nativeExportedJson));
+assert.equal(wasmImported.ok, true, `WASM import of native bundle failed: ${JSON.stringify(wasmImported)}`);
+assert.equal(wasmImported.verification.verified, true);
+assert.equal(wasmImported.verification.safety_passed, true);
+assert.equal(wasmImported.verification.actual_trace_sha256, nativeHashes["snapshot-chunk-chaos"]);
+
+// Direction 2: WASM raft_export_trace_bundle -> temp file -> native raft_replay replay --verify
+const wasmExported = callWithJson(ex.raft_export_trace_bundle, {
+  spec: driftMeta.default_spec,
+  tick: 120,
+});
+assert.equal(wasmExported.ok, true, `WASM export failed: ${JSON.stringify(wasmExported)}`);
+assert.equal(wasmExported.bundle.schema_version, 2);
+assert.equal(wasmExported.bundle.expected_trace_sha256, nativeHashes["read-drift-boundary"]);
+
+const bundleTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "rps-bundle-"));
+try {
+  const bundleFile = path.join(bundleTmpDir, "wasm-exported.json");
+  fs.writeFileSync(bundleFile, wasmExported.bundle_json, "utf8");
+  const cliReplayOut = execFileSync(
+    replayBin,
+    ["replay", "--in", bundleFile, "--verify", "--json"],
+    { encoding: "utf8" }
+  );
+  const cliVerification = JSON.parse(cliReplayOut);
+  assert.equal(cliVerification.verified, true);
+  assert.equal(cliVerification.actual_trace_sha256, nativeHashes["read-drift-boundary"]);
+} finally {
+  fs.rmSync(bundleTmpDir, { recursive: true, force: true });
+}
+
+// Tampered trace digest must parse cleanly and report verified === false
+const tamperedObj = JSON.parse(nativeExportedJson);
+tamperedObj.expected_trace_sha256 = "0".repeat(64);
+const tamperedRes = callWithRawBytes(ex.raft_import_trace_bundle, enc.encode(JSON.stringify(tamperedObj)));
+assert.equal(tamperedRes.ok, true);
+assert.equal(tamperedRes.verification.verified, false);
+assert.ok(tamperedRes.verification.mismatches.length >= 1);
+
+// Malformed-input corpus on WASM (truncated JSON, wrong types, > 2^53 in spec.seed, 200-level deep nesting, invalid UTF-8, > 131072 B)
+const badSeedBundle = JSON.parse(nativeExportedJson);
+badSeedBundle.spec.seed = 9007199254740993;
+const badSeedRaw = JSON.stringify(badSeedBundle).replace("9007199254740992", "9007199254740993");
+const malformedPayloads = [
+  enc.encode('{"schema_version":2,"spec":'),
+  enc.encode('{"schema_version":"two","spec":null}'),
+  enc.encode(badSeedRaw),
+  enc.encode("[".repeat(200) + "]".repeat(200)),
+  new Uint8Array([0xff, 0xfe, 0x7b, 0x7d]),
+];
+for (const payload of malformedPayloads) {
+  const r = callWithRawBytes(ex.raft_import_trace_bundle, payload);
+  assert.equal(r.ok, false, `Malformed bundle payload unexpectedly succeeded: ${JSON.stringify(r)}`);
+}
+assert.equal(ex.raft_alloc_input(131_073) >>> 0, 0, "131073 B trace bundle must exceed 128 KiB cap");
+
+// Confirm export + valid import + failed imports NEVER mutated cached last_spec (still joint-split-vote-transfer).
+const afterBundleDetail = readOutput(ex.raft_get_tick_detail(50) >>> 0);
+assert.equal(afterBundleDetail.ok, true);
+assert.deepEqual(
+  afterBundleDetail.detail,
+  beforeProbeDetail.detail,
+  "raft_export_trace_bundle / raft_import_trace_bundle mutated cached last_spec"
+);
+
 // 5. URL encode/decode round-trip via WASM
 const encRes = callWithJson(ex.raft_encode_url, { spec: asymPvSpec, tick: 64 });
 assert.equal(encRes.ok, true);
@@ -203,5 +289,5 @@ const peakBytes = ex.memory.buffer.byteLength;
 assert.ok(peakBytes <= 16 * 1024 * 1024, `WASM memory ${peakBytes} B exceeded 16 MiB stress bound`);
 
 console.log(
-  `test_wasm_headless.mjs: PASS (9/9 presets, 9/9 x86_64==wasm32 SHA-256 + probe parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
+  `test_wasm_headless.mjs: PASS (9/9 presets, 9/9 x86_64==wasm32 SHA-256 + probe + bidirectional bundle parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
 );

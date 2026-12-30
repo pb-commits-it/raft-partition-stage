@@ -8,10 +8,11 @@
 
 use raft_core::{
     all_presets, check_linearizability, compute_counterfactuals, decode_url_state,
-    encode_url_state, run_read_anomaly_probe, run_simulation_compact, run_simulation_detail_at,
-    ClientOpRecord, CounterfactualSummary, LinearizabilityResult, MessageTrace, PresetMetadata,
-    ReadProbeReport, ReadProbeRequest, SafetyAudit, ScenarioSpec, SimMetrics, TickDetail,
-    TickSummary,
+    encode_url_state, export_trace_bundle, parse_and_verify_trace_bundle, run_read_anomaly_probe,
+    run_simulation_compact, run_simulation_detail_at, ClientOpRecord, CounterfactualSummary,
+    LinearizabilityResult, MessageTrace, PresetMetadata, ReadProbeReport, ReadProbeRequest,
+    ReplayVerification, SafetyAudit, ScenarioSpec, SimMetrics, TickDetail, TickSummary,
+    TraceBundle,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -129,6 +130,20 @@ struct DecodeUrlResponse {
 struct ReadProbeResponse {
     ok: bool,
     report: ReadProbeReport,
+}
+
+#[derive(Serialize)]
+struct ExportTraceBundleResponse {
+    ok: bool,
+    bundle: TraceBundle,
+    bundle_json: String,
+}
+
+#[derive(Serialize)]
+struct ImportTraceBundleResponse {
+    ok: bool,
+    verification: ReplayVerification,
+    bundle: TraceBundle,
 }
 
 /// Returns the major ABI version supported by this module.
@@ -331,6 +346,57 @@ pub extern "C" fn raft_run_read_probe(len: u32) -> u32 {
         };
         match run_read_anomaly_probe(&req) {
             Ok(report) => st.write_json(&ReadProbeResponse { ok: true, report }),
+            Err(e) => st.write_error(&e),
+        }
+    })
+}
+
+/// Exports a deterministic `v2` TraceBundle JSON without mutating cached `last_spec`.
+// SAFETY: unique C-ABI export scoped to the `raft-wasm` cdylib module.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn raft_export_trace_bundle(len: u32) -> u32 {
+    let n = len as usize;
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if n == 0 || n > st.input_buf.len() || n > MAX_INPUT_BYTES {
+            return st.write_error("input length out of bounds");
+        }
+        let req: EncodeUrlRequest = match serde_json::from_slice(&st.input_buf[..n]) {
+            Ok(r) => r,
+            Err(e) => return st.write_error(&format!("invalid JSON request: {e}")),
+        };
+        match export_trace_bundle(&req.spec, req.tick) {
+            Ok((bundle, bundle_json)) => st.write_json(&ExportTraceBundleResponse {
+                ok: true,
+                bundle,
+                bundle_json,
+            }),
+            Err(e) => st.write_error(&e),
+        }
+    })
+}
+
+/// Parses and deterministically verifies raw UTF-8 `TraceBundle` JSON bytes directly from
+/// `input_buf[..len]` (128 KiB cap parity with native CLI). Strictly verify-only: never mutates
+/// cached `last_spec`.
+// SAFETY: unique C-ABI export scoped to the `raft-wasm` cdylib module.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn raft_import_trace_bundle(len: u32) -> u32 {
+    let n = len as usize;
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if n == 0 || n > st.input_buf.len() || n > MAX_INPUT_BYTES {
+            return st.write_error("input length out of bounds");
+        }
+        let res = parse_and_verify_trace_bundle(&st.input_buf[..n]);
+        match res {
+            Ok((bundle, _, _, verification)) => st.write_json(&ImportTraceBundleResponse {
+                ok: true,
+                verification,
+                bundle,
+            }),
             Err(e) => st.write_error(&e),
         }
     })

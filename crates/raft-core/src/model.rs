@@ -916,7 +916,7 @@ pub struct TickDetail {
 }
 
 /// Continuous audit report for all 5 Ongaro Figure 3 safety invariants.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyAudit {
     pub election_safety: bool,
     pub leader_append_only: bool,
@@ -957,7 +957,7 @@ impl Default for SafetyAudit {
 }
 
 /// Aggregate simulation metrics surfaced in the UI and benchmarks.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimMetrics {
     pub max_term: u64,
     pub leader_elections: u32,

@@ -3,7 +3,7 @@
 //! and minimal violation witnesses.
 
 use crate::model::{ClientOpKind, ClientOpRecord, ClientOpStatus, ClientOutput};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum DFS state expansions permitted per register key before reporting `SearchBudgetExceeded`.
@@ -12,7 +12,7 @@ pub const MAX_MEMO_STATES: usize = 65_536;
 pub const MAX_OPS_PER_KEY: usize = 64;
 
 /// Tri-state linearizability outcome (precedence: `NonLinearizable > SearchBudgetExceeded > Linearizable`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LinearizabilityStatus {
     Linearizable,
     NonLinearizable,

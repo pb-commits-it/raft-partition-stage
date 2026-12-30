@@ -12,6 +12,7 @@ pub mod read_probe;
 pub mod rng;
 pub mod sha256;
 pub mod sim;
+pub mod trace_bundle;
 pub mod url_codec;
 
 /// Crate API version identifier.
@@ -38,6 +39,10 @@ pub use read_probe::{
     DEFAULT_PROBE_RATES_MILLI, MAX_PROBE_SAMPLES,
 };
 pub use sim::{run_simulation, run_simulation_compact, run_simulation_detail_at};
+pub use trace_bundle::{
+    export_trace_bundle, parse_and_verify_trace_bundle, ReplayVerification, TraceBundle,
+    MAX_TRACE_BUNDLE_BYTES, TRACE_BUNDLE_SCHEMA_VERSION,
+};
 pub use url_codec::{decode_url_state, encode_url_state, MAX_URL_LEN};
 
 #[cfg(test)]
