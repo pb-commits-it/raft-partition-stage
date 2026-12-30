@@ -121,6 +121,19 @@ pub enum NodeEffect {
         last_included_term: u64,
         snapshot_kv: BTreeMap<String, i64>,
     },
+    TimeoutNowSent {
+        from: NodeId,
+        to: NodeId,
+        term: u64,
+    },
+    JointConfigEntered {
+        node: NodeId,
+        index: u64,
+    },
+    ConfigRolledBack {
+        node: NodeId,
+        index: u64,
+    },
 }
 
 /// Leader-side tracking for an active chunked `InstallSnapshot` transfer to a single peer.
@@ -216,6 +229,11 @@ pub struct RaftNode {
     pending_writes: BTreeMap<u64, u64>, // log_index -> client_op_id
     snapshot_transfers: Vec<(NodeId, SnapshotTransferState)>,
     incoming_snapshot: Option<IncomingSnapshot>,
+    lease_revoked_for_term: bool,
+    transfer_target: Option<NodeId>,
+    transfer_started_milli: u64,
+    transfer_timeout_now_sent: bool,
+    pending_reconfig: Option<(Vec<NodeId>, u64)>,
 }
 
 impl RaftNode {
@@ -267,6 +285,11 @@ impl RaftNode {
             pending_writes: BTreeMap::new(),
             snapshot_transfers: Vec::new(),
             incoming_snapshot: None,
+            lease_revoked_for_term: false,
+            transfer_target: None,
+            transfer_started_milli: 0,
+            transfer_timeout_now_sent: false,
+            pending_reconfig: None,
         };
         node.reset_election_timer(flags, rng);
         node
@@ -409,6 +432,11 @@ impl RaftNode {
         self.pre_votes.clear();
         self.votes_received.clear();
         self.lease_until_local = 0;
+        self.lease_revoked_for_term = false;
+        self.transfer_target = None;
+        self.transfer_started_milli = 0;
+        self.transfer_timeout_now_sent = false;
+        self.pending_reconfig = None;
         self.snapshot_transfers.clear();
         self.incoming_snapshot = None;
         if was_leader {
@@ -440,6 +468,11 @@ impl RaftNode {
         self.peer_acked_send_milli.clear();
         self.acked_read_ctx.clear();
         self.lease_until_local = 0;
+        self.lease_revoked_for_term = false;
+        self.transfer_target = None;
+        self.transfer_started_milli = 0;
+        self.transfer_timeout_now_sent = false;
+        self.pending_reconfig = None;
         self.last_leader_contact_milli = None;
         self.snapshot_transfers.clear();
         self.incoming_snapshot = None;
@@ -457,6 +490,11 @@ impl RaftNode {
         self.last_applied = self.snapshot_last_index;
         self.kv_store = self.snapshot_kv.clone();
         self.last_leader_contact_milli = None;
+        self.lease_revoked_for_term = false;
+        self.transfer_target = None;
+        self.transfer_started_milli = 0;
+        self.transfer_timeout_now_sent = false;
+        self.pending_reconfig = None;
         self.snapshot_transfers.clear();
         self.incoming_snapshot = None;
         self.recompute_config_from_log();
@@ -553,6 +591,27 @@ impl RaftNode {
                     }
                 }
 
+                // Abort leadership transfer after election_timeout_max so writes resume while
+                // keeping lease_revoked_for_term = true for the remainder of this term.
+                if self.transfer_target.is_some()
+                    && self
+                        .local_clock_milli
+                        .saturating_sub(self.transfer_started_milli)
+                        >= flags.election_timeout_max.saturating_mul(1_000)
+                {
+                    self.transfer_target = None;
+                    self.transfer_timeout_now_sent = false;
+                }
+
+                // Abort stalled learner catch-up gating after 2 * election_timeout_max.
+                if let Some((_, started_milli)) = self.pending_reconfig {
+                    if self.local_clock_milli.saturating_sub(started_milli)
+                        >= flags.election_timeout_max.saturating_mul(2_000)
+                    {
+                        self.pending_reconfig = None;
+                    }
+                }
+
                 // Periodic heartbeats / replication
                 if self.local_clock_milli >= self.next_heartbeat_milli {
                     self.next_heartbeat_milli = self
@@ -621,6 +680,17 @@ impl RaftNode {
         outbox: &mut Vec<OutboundRpc>,
         effects: &mut Vec<NodeEffect>,
     ) {
+        self.start_election_with_mode(false, flags, rng, outbox, effects);
+    }
+
+    fn start_election_with_mode(
+        &mut self,
+        is_leadership_transfer: bool,
+        flags: &RaftFlags,
+        rng: &mut SplitMix64,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) {
         self.current_term = self.current_term.saturating_add(1);
         self.role = Role::Candidate;
         self.leader_id = None;
@@ -628,6 +698,11 @@ impl RaftNode {
         self.pre_votes.clear();
         self.votes_received.clear();
         self.votes_received.insert(self.id);
+        self.lease_revoked_for_term = false;
+        self.transfer_target = None;
+        self.transfer_started_milli = 0;
+        self.transfer_timeout_now_sent = false;
+        self.pending_reconfig = None;
         self.reset_election_timer(flags, rng);
 
         effects.push(NodeEffect::ElectionTermStarted {
@@ -649,6 +724,7 @@ impl RaftNode {
                     candidate_id: self.id,
                     last_log_index,
                     last_log_term,
+                    is_leadership_transfer,
                 },
             });
         }
@@ -674,6 +750,11 @@ impl RaftNode {
             .local_clock_milli
             .saturating_add(flags.heartbeat_interval.saturating_mul(1_000));
         self.lease_until_local = 0;
+        self.lease_revoked_for_term = false;
+        self.transfer_target = None;
+        self.transfer_started_milli = 0;
+        self.transfer_timeout_now_sent = false;
+        self.pending_reconfig = None;
         self.acked_read_ctx.clear();
         self.peer_last_ack_milli.clear();
         self.peer_acked_send_milli.clear();
@@ -934,7 +1015,11 @@ impl RaftNode {
         outbox: &mut Vec<OutboundRpc>,
         effects: &mut Vec<NodeEffect>,
     ) -> bool {
-        if self.crashed || self.role != Role::Leader || !self.can_append_log() {
+        if self.crashed
+            || self.role != Role::Leader
+            || self.transfer_target.is_some()
+            || !self.can_append_log()
+        {
             return false;
         }
         let idx = self.last_log_index().saturating_add(1);
@@ -972,7 +1057,11 @@ impl RaftNode {
             ReadMode::LeaseRead => {
                 let committed_current_term =
                     self.term_at(self.commit_index) == Some(self.current_term);
-                if committed_current_term && self.local_clock_milli <= self.lease_until_local {
+                if !self.lease_revoked_for_term
+                    && self.transfer_target.is_none()
+                    && committed_current_term
+                    && self.local_clock_milli <= self.lease_until_local
+                {
                     let value = self.kv_store.get(&key).copied();
                     effects.push(NodeEffect::ClientReadCompleted { op_id, value });
                 } else {
@@ -997,6 +1086,91 @@ impl RaftNode {
         }
     }
 
+    /// Initiates a lease-safe `TimeoutNow` leadership transfer to voting peer `target` (Ongaro §3.10).
+    /// Immediately revokes this leader's read lease for the remainder of the current term before
+    /// emitting `TimeoutNowReq`, preventing stale `LeaseRead` responses even if transfer aborts.
+    pub fn handle_transfer_leadership(
+        &mut self,
+        target: NodeId,
+        flags: &RaftFlags,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) -> bool {
+        if self.crashed
+            || self.role != Role::Leader
+            || target == self.id
+            || !self.config.is_voter(target)
+        {
+            return false;
+        }
+        self.lease_revoked_for_term = true;
+        self.lease_until_local = 0;
+        self.transfer_target = Some(target);
+        self.transfer_started_milli = self.local_clock_milli;
+        self.transfer_timeout_now_sent = false;
+        self.init_missing_peer_indices();
+
+        let target_match = self.match_index.get(&target).copied().unwrap_or(0);
+        if target_match >= self.last_log_index() {
+            self.emit_timeout_now(target, outbox, effects);
+        } else {
+            let next_idx = self
+                .next_index
+                .get(&target)
+                .copied()
+                .unwrap_or_else(|| self.last_log_index().saturating_add(1))
+                .max(1);
+            if self.snapshot_last_index > 0 && next_idx <= self.snapshot_last_index {
+                self.send_install_snapshot_to(target, flags, outbox);
+            } else {
+                let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
+                self.send_append_entries_to(target, active_ctx, outbox);
+            }
+        }
+        true
+    }
+
+    fn emit_timeout_now(
+        &mut self,
+        target: NodeId,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) {
+        self.lease_revoked_for_term = true;
+        self.lease_until_local = 0;
+        self.transfer_timeout_now_sent = true;
+        outbox.push(OutboundRpc {
+            from: self.id,
+            to: target,
+            payload: RpcPayload::TimeoutNowReq {
+                term: self.current_term,
+                from_leader: self.id,
+            },
+        });
+        effects.push(NodeEffect::TimeoutNowSent {
+            from: self.id,
+            to: target,
+            term: self.current_term,
+        });
+    }
+
+    fn maybe_complete_transfer_catchup(
+        &mut self,
+        peer: NodeId,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) {
+        if self.role == Role::Leader
+            && self.transfer_target == Some(peer)
+            && !self.transfer_timeout_now_sent
+        {
+            let target_match = self.match_index.get(&peer).copied().unwrap_or(0);
+            if target_match >= self.last_log_index() {
+                self.emit_timeout_now(peer, outbox, effects);
+            }
+        }
+    }
+
     /// Proposes a Joint Consensus membership change `C_old -> C_{old,new}` on the leader.
     pub fn handle_start_config_change(
         &mut self,
@@ -1006,11 +1180,15 @@ impl RaftNode {
         outbox: &mut Vec<OutboundRpc>,
         effects: &mut Vec<NodeEffect>,
     ) -> bool {
-        if self.crashed || self.role != Role::Leader || !self.can_append_log() {
+        if self.crashed
+            || self.role != Role::Leader
+            || self.transfer_target.is_some()
+            || !self.can_append_log()
+        {
             return false;
         }
         // Reject overlapping config changes or before a current-term entry commits.
-        if self.config.is_joint() {
+        if self.config.is_joint() || self.pending_reconfig.is_some() {
             return false;
         }
         if self.last_config_log_index() > self.commit_index {
@@ -1019,12 +1197,58 @@ impl RaftNode {
         if self.term_at(self.commit_index) != Some(self.current_term) {
             return false;
         }
-        let c_old_vec: Vec<NodeId> = self.config.c_old.iter().copied().collect();
         let c_new_set: BTreeSet<NodeId> = new_voters.iter().copied().collect();
         if c_new_set.is_empty() {
             return false;
         }
         let c_new_vec: Vec<NodeId> = c_new_set.iter().copied().collect();
+
+        if flags.require_learner_catchup {
+            self.init_missing_peer_indices();
+            let threshold = self.last_log_index().saturating_sub(1);
+            let lagging: Vec<NodeId> = c_new_vec
+                .iter()
+                .copied()
+                .filter(|v| {
+                    !self.config.c_old.contains(v)
+                        && self.match_index.get(v).copied().unwrap_or(0) < threshold
+                })
+                .collect();
+            if !lagging.is_empty() {
+                self.pending_reconfig = Some((c_new_vec, self.local_clock_milli));
+                let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
+                for peer in lagging {
+                    let next_idx = self
+                        .next_index
+                        .get(&peer)
+                        .copied()
+                        .unwrap_or_else(|| self.last_log_index().saturating_add(1))
+                        .max(1);
+                    if self.snapshot_last_index > 0 && next_idx <= self.snapshot_last_index {
+                        self.send_install_snapshot_to(peer, flags, outbox);
+                    } else {
+                        self.send_append_entries_to(peer, active_ctx, outbox);
+                    }
+                }
+                return true;
+            }
+        }
+
+        self.append_joint_config(c_new_vec, flags, rng, outbox, effects)
+    }
+
+    fn append_joint_config(
+        &mut self,
+        c_new_vec: Vec<NodeId>,
+        flags: &RaftFlags,
+        rng: &mut SplitMix64,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) -> bool {
+        if self.crashed || self.role != Role::Leader || !self.can_append_log() {
+            return false;
+        }
+        let c_old_vec: Vec<NodeId> = self.config.c_old.iter().copied().collect();
         let idx = self.last_log_index().saturating_add(1);
         self.log.push(LogEntry {
             index: idx,
@@ -1034,12 +1258,45 @@ impl RaftNode {
                 c_new: c_new_vec,
             },
         });
+        effects.push(NodeEffect::JointConfigEntered {
+            node: self.id,
+            index: idx,
+        });
         self.recompute_config_from_log();
         self.init_missing_peer_indices();
         self.advance_leader_commit_index(flags, rng, outbox, effects);
         let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
         self.broadcast_append_entries(flags, active_ctx, outbox);
         true
+    }
+
+    fn try_advance_pending_reconfig(
+        &mut self,
+        flags: &RaftFlags,
+        rng: &mut SplitMix64,
+        outbox: &mut Vec<OutboundRpc>,
+        effects: &mut Vec<NodeEffect>,
+    ) {
+        if self.role != Role::Leader || self.config.is_joint() {
+            return;
+        }
+        let ready = match &self.pending_reconfig {
+            Some((target_voters, _)) => {
+                let threshold = self.last_log_index().saturating_sub(1);
+                self.last_config_log_index() <= self.commit_index
+                    && self.term_at(self.commit_index) == Some(self.current_term)
+                    && target_voters.iter().all(|v| {
+                        self.config.c_old.contains(v)
+                            || self.match_index.get(v).copied().unwrap_or(0) >= threshold
+                    })
+            }
+            None => false,
+        };
+        if ready {
+            if let Some((target_voters, _)) = self.pending_reconfig.take() {
+                let _ = self.append_joint_config(target_voters, flags, rng, outbox, effects);
+            }
+        }
     }
 
     fn maybe_propose_config_final(&mut self) -> bool {
@@ -1142,13 +1399,17 @@ impl RaftNode {
                 candidate_id,
                 last_log_index,
                 last_log_term,
+                is_leadership_transfer,
             } => {
-                // Ongaro §6.2: Under CheckQuorum, ignore RequestVote while leader lease holds.
-                if flags.check_quorum && self.within_leader_lease(flags) {
+                // Ongaro §6.2 & §3.10: Under CheckQuorum, ignore non-transfer RequestVote while
+                // leader lease holds; honor explicit TimeoutNow leadership-transfer elections even
+                // on the current leader so it steps down cleanly.
+                if flags.check_quorum && !is_leadership_transfer && self.within_leader_lease(flags)
+                {
                     return;
                 }
                 if term > self.current_term {
-                    if self.role == Role::Leader {
+                    if self.role == Role::Leader && !is_leadership_transfer {
                         effects.push(NodeEffect::LeaderDisruptedByRequestVote {
                             leader: self.id,
                             challenger: candidate_id,
@@ -1268,6 +1529,20 @@ impl RaftNode {
                         };
                         if let Some(existing) = self.log.get(pos) {
                             if existing.term != entry.term {
+                                if let Some(tail) = self.log.get(pos..) {
+                                    for dropped in tail {
+                                        if matches!(
+                                            dropped.command,
+                                            Command::ConfigJoint { .. }
+                                                | Command::ConfigFinal { .. }
+                                        ) {
+                                            effects.push(NodeEffect::ConfigRolledBack {
+                                                node: self.id,
+                                                index: dropped.index,
+                                            });
+                                        }
+                                    }
+                                }
                                 self.log.truncate(pos);
                                 config_changed = true;
                                 if self.can_append_log() {
@@ -1378,6 +1653,19 @@ impl RaftNode {
                     };
                     if let Some(existing) = self.log.get(pos) {
                         if existing.term != entry.term {
+                            if let Some(tail) = self.log.get(pos..) {
+                                for dropped in tail {
+                                    if matches!(
+                                        dropped.command,
+                                        Command::ConfigJoint { .. } | Command::ConfigFinal { .. }
+                                    ) {
+                                        effects.push(NodeEffect::ConfigRolledBack {
+                                            node: self.id,
+                                            index: dropped.index,
+                                        });
+                                    }
+                                }
+                            }
                             self.log.truncate(pos);
                             config_changed = true;
                             if self.can_append_log() {
@@ -1465,6 +1753,8 @@ impl RaftNode {
                         self.next_index.insert(from, match_index + 1);
                     }
                     self.advance_leader_commit_index(flags, rng, outbox, effects);
+                    self.try_advance_pending_reconfig(flags, rng, outbox, effects);
+                    self.maybe_complete_transfer_catchup(from, outbox, effects);
                 } else {
                     // Guard backtracking against stale out-of-order rejections.
                     let cur_match = self.match_index.get(&from).copied().unwrap_or(0);
@@ -1750,6 +2040,8 @@ impl RaftNode {
                     self.next_index
                         .insert(from, cur_next.max(new_match.saturating_add(1)));
                     self.advance_leader_commit_index(flags, rng, outbox, effects);
+                    self.try_advance_pending_reconfig(flags, rng, outbox, effects);
+                    self.maybe_complete_transfer_catchup(from, outbox, effects);
                     if self.role == Role::Leader {
                         let active_ctx = self.pending_reads.last().map(|r| r.read_ctx);
                         let updated_next = self.next_index.get(&from).copied().unwrap_or(1);
@@ -1777,10 +2069,27 @@ impl RaftNode {
                     }
                 }
             }
+            RpcPayload::TimeoutNowReq {
+                term,
+                from_leader: _,
+            } => {
+                // Ongaro §3.10: Equal-term voter immediately initiates a single-round transfer
+                // election without waiting for election timeout or PreVote.
+                if term == self.current_term
+                    && self.config.is_voter(self.id)
+                    && self.role != Role::Leader
+                {
+                    self.start_election_with_mode(true, flags, rng, outbox, effects);
+                }
+            }
         }
     }
 
     fn update_leader_lease(&mut self, flags: &RaftFlags) {
+        if self.lease_revoked_for_term {
+            self.lease_until_local = 0;
+            return;
+        }
         self.peer_acked_send_milli
             .insert(self.id, self.local_clock_milli);
         let quorum_send = self.config.quorum_value(&self.peer_acked_send_milli);
@@ -1819,11 +2128,28 @@ impl RaftNode {
                 self.broadcast_append_entries(flags, active_ctx, outbox);
             }
 
-            // Ongaro §4.3: Once C_new commits and leader is no longer a voter, step down cleanly.
+            // Ongaro §4.3: Once C_new commits and leader is no longer a voter, optionally hand off
+            // via lease-safe TimeoutNow before stepping down cleanly.
             if !self.config.is_joint()
                 && !self.config.is_voter(self.id)
                 && self.last_config_log_index() <= self.commit_index
             {
+                if flags.transfer_leadership_on_stepdown {
+                    if let Some(best_voter) = self
+                        .config
+                        .all_voters()
+                        .into_iter()
+                        .filter(|&v| v != self.id)
+                        .max_by_key(|v| {
+                            (
+                                self.match_index.get(v).copied().unwrap_or(0),
+                                std::cmp::Reverse(v.0),
+                            )
+                        })
+                    {
+                        self.emit_timeout_now(best_voter, outbox, effects);
+                    }
+                }
                 self.step_down(self.current_term, flags, rng, effects);
             }
         }

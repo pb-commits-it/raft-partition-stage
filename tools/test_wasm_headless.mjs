@@ -44,7 +44,7 @@ function callWithJson(fn, obj) {
 const presetsLen = ex.raft_presets_json() >>> 0;
 const presetsPayload = readOutput(presetsLen);
 assert.equal(presetsPayload.ok, true);
-assert.equal(presetsPayload.presets.length, 7, "Expected 7 presets");
+assert.equal(presetsPayload.presets.length, 8, "Expected 8 presets");
 
 // 2. Live x86_64 native vs wasm32 SHA-256 trace digest parity across all 6 presets
 const targetDir = process.env.CARGO_TARGET_DIR
@@ -114,6 +114,15 @@ const snapDetailEnd = readOutput(ex.raft_get_tick_detail(180) >>> 0);
 assert.equal(snapDetailEnd.ok, true);
 assert.ok(snapDetailEnd.detail.nodes[4].snapshot_last_index >= 4, "Node E must have installed snapshot");
 
+// 4c. Joint split-vote safety & TimeoutNow transfer preset in WASM
+const jointXferMeta = presetsPayload.presets.find((p) => p.id === "joint-split-vote-transfer");
+assert.ok(jointXferMeta, "Expected joint-split-vote-transfer preset");
+const jointXferRes = callWithJson(ex.raft_run_simulation, { spec: jointXferMeta.default_spec });
+assert.equal(jointXferRes.ok, true);
+assert.equal(jointXferRes.linearizability.status, "Linearizable");
+assert.ok(jointXferRes.metrics.joint_config_transitions >= 1, "Expected joint_config_transitions >= 1");
+assert.ok(jointXferRes.metrics.timeout_now_transfers >= 1, "Expected timeout_now_transfers >= 1");
+
 // 5. URL encode/decode round-trip via WASM
 const encRes = callWithJson(ex.raft_encode_url, { spec: asymPvSpec, tick: 64 });
 assert.equal(encRes.ok, true);
@@ -168,5 +177,5 @@ const peakBytes = ex.memory.buffer.byteLength;
 assert.ok(peakBytes <= 16 * 1024 * 1024, `WASM memory ${peakBytes} B exceeded 16 MiB stress bound`);
 
 console.log(
-  `test_wasm_headless.mjs: PASS (7/7 presets, 7/7 x86_64==wasm32 SHA-256 parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
+  `test_wasm_headless.mjs: PASS (8/8 presets, 8/8 x86_64==wasm32 SHA-256 parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
 );

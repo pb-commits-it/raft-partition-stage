@@ -413,7 +413,11 @@ fn run_simulation_mode(
     let mut leader_disruptions: u32 = 0;
     let mut snapshots_taken: u32 = 0;
     let mut snapshots_installed: u32 = 0;
+    let mut timeout_now_transfers: u32 = 0;
+    let mut joint_config_transitions: u32 = 0;
+    let mut config_rollbacks: u32 = 0;
     let mut election_attempts: Vec<(NodeId, u64, bool)> = Vec::new();
+    let mut candidates_mask_by_term: Vec<(u64, u8)> = Vec::new();
     let mut won_terms: BTreeSet<(NodeId, u64)> = BTreeSet::new();
 
     for tick in 0..=last_tick {
@@ -491,6 +495,16 @@ fn run_simulation_mode(
                                 new_voters,
                                 &spec.flags,
                                 &mut rng,
+                                &mut outbox,
+                                &mut effects,
+                            );
+                        }
+                    }
+                    EventAction::TransferLeadership { target } => {
+                        if let Some(leader) = pick_active_leader(&mut nodes) {
+                            let _ = leader.handle_transfer_leadership(
+                                *target,
+                                &spec.flags,
                                 &mut outbox,
                                 &mut effects,
                             );
@@ -671,6 +685,14 @@ fn run_simulation_mode(
                 }
                 NodeEffect::ElectionTermStarted { node, term } => {
                     election_attempts.push((node, term, leader_elections > 0 || term > 1));
+                    let bit = 1u8.checked_shl(u32::from(node.0)).unwrap_or(0);
+                    if let Some((_, mask)) =
+                        candidates_mask_by_term.iter_mut().find(|(t, _)| *t == term)
+                    {
+                        *mask |= bit;
+                    } else {
+                        candidates_mask_by_term.push((term, bit));
+                    }
                 }
                 NodeEffect::LeaderDisruptedByRequestVote { .. } => {
                     leader_disruptions = leader_disruptions.saturating_add(1);
@@ -788,6 +810,15 @@ fn run_simulation_mode(
                         );
                     }
                 }
+                NodeEffect::TimeoutNowSent { .. } => {
+                    timeout_now_transfers = timeout_now_transfers.saturating_add(1);
+                }
+                NodeEffect::JointConfigEntered { .. } => {
+                    joint_config_transitions = joint_config_transitions.saturating_add(1);
+                }
+                NodeEffect::ConfigRolledBack { .. } => {
+                    config_rollbacks = config_rollbacks.saturating_add(1);
+                }
             }
         }
 
@@ -837,6 +868,16 @@ fn run_simulation_mode(
         election_attempts
             .iter()
             .filter(|(node, term, post_boot)| *post_boot && !won_terms.contains(&(*node, *term)))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+
+    let split_vote_rounds = u32::try_from(
+        candidates_mask_by_term
+            .iter()
+            .filter(|(term, mask)| {
+                mask.count_ones() >= 2 && !won_terms.iter().any(|(_, wt)| wt == term)
+            })
             .count(),
     )
     .unwrap_or(u32::MAX);
@@ -892,6 +933,10 @@ fn run_simulation_mode(
         snapshot_chunks_dropped,
         snapshot_chunks_reordered,
         snapshot_chunks_duplicated,
+        split_vote_rounds,
+        timeout_now_transfers,
+        joint_config_transitions,
+        config_rollbacks,
     };
 
     let trace_sha256 =
@@ -1015,12 +1060,18 @@ fn compute_canonical_trace_hash(
         h.update_str("v2");
         h.update_u64(spec.flags.snapshot_threshold);
         h.update_u64(spec.flags.snapshot_chunk_entries);
+        h.update_u8(u8::from(spec.flags.require_learner_catchup));
+        h.update_u8(u8::from(spec.flags.transfer_leadership_on_stepdown));
         h.update_u64(u64::from(metrics.snapshots_taken));
         h.update_u64(u64::from(metrics.snapshots_installed));
         h.update_u64(metrics.snapshot_chunks_sent);
         h.update_u64(metrics.snapshot_chunks_dropped);
         h.update_u64(metrics.snapshot_chunks_reordered);
         h.update_u64(metrics.snapshot_chunks_duplicated);
+        h.update_u64(u64::from(metrics.split_vote_rounds));
+        h.update_u64(u64::from(metrics.timeout_now_transfers));
+        h.update_u64(u64::from(metrics.joint_config_transitions));
+        h.update_u64(u64::from(metrics.config_rollbacks));
         for t in ticks {
             for n in &t.nodes {
                 h.update_u64(n.snapshot_last_index);

@@ -7,7 +7,7 @@ use raft_core::{
 #[test]
 fn all_presets_satisfy_safety_and_expected_signatures() {
     let presets = all_presets();
-    assert_eq!(presets.len(), 7, "expected exactly 7 built-in presets");
+    assert_eq!(presets.len(), 8, "expected exactly 8 built-in presets");
 
     for meta in &presets {
         let spec = preset_spec(&meta.id).expect("preset must load");

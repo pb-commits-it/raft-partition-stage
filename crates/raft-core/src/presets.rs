@@ -73,6 +73,7 @@ pub fn all_presets() -> Vec<PresetMetadata> {
         preset_joint_consensus(),
         preset_figure8_commit(),
         preset_snapshot_chunk_chaos(),
+        preset_joint_split_vote_transfer(),
     ]
 }
 
@@ -459,6 +460,81 @@ fn preset_snapshot_chunk_chaos() -> PresetMetadata {
         category: "Compaction §7".to_string(),
         summary: "Leader A compacts committed entries while E is partitioned, then transfers a chunked InstallSnapshot across dropped, reordered, and duplicated chunks before replicating the tail.".to_string(),
         default_scrub_tick: 84,
+        default_spec: spec,
+    }
+}
+
+fn preset_joint_split_vote_transfer() -> PresetMetadata {
+    let mut flags = base_flags();
+    flags.pre_vote = true;
+    flags.check_quorum = true;
+    flags.read_mode = ReadMode::ReadIndex;
+    flags.require_learner_catchup = true;
+    flags.transfer_leadership_on_stepdown = true;
+
+    let mut events = vec![
+        ScheduledEvent {
+            at_tick: 30,
+            action: EventAction::ClientPut {
+                target: None,
+                key: "x".to_string(),
+                value: 1,
+            },
+        },
+        ScheduledEvent {
+            at_tick: 46,
+            action: EventAction::StartConfigChange {
+                new_voters: vec![NodeId(2), NodeId(3), NodeId(4)],
+            },
+        },
+    ];
+    // Tick 47 (after ConfigJoint is emitted toward {D,E}, before majority acks commit it):
+    // cut {D,E} -> {A,B,C} and {A,B} <-> {C}, creating a 3-way split across C_old and C_new.
+    for from in [3u8, 4] {
+        for to in 0..3u8 {
+            events.push(link_event(47, from, to, false, false));
+        }
+    }
+    for u in [0u8, 1] {
+        events.push(link_event(47, u, 2, false, false));
+        events.push(link_event(47, 2, u, false, false));
+    }
+    // Tick 105: heal all links so dual-quorum election commits ConfigJoint and transitions to C_new.
+    for from in [3u8, 4] {
+        for to in 0..3u8 {
+            events.push(link_event(105, from, to, true, false));
+        }
+    }
+    for u in [0u8, 1] {
+        events.push(link_event(105, u, 2, true, false));
+        events.push(link_event(105, 2, u, true, false));
+    }
+    // Tick 170: explicit TimeoutNow leadership transfer to voter D(3) in {C,D,E}.
+    events.push(ScheduledEvent {
+        at_tick: 170,
+        action: EventAction::TransferLeadership { target: NodeId(3) },
+    });
+    events.push(ScheduledEvent {
+        at_tick: 190,
+        action: EventAction::ClientPut {
+            target: None,
+            key: "x".to_string(),
+            value: 2,
+        },
+    });
+
+    let mut spec = ScenarioSpec::new(5, 19, 220, flags);
+    spec.preset_id = "joint-split-vote-transfer".to_string();
+    spec.initial_voters = vec![NodeId(0), NodeId(1), NodeId(2)];
+    spec.events = events;
+
+    PresetMetadata {
+        id: "joint-split-vote-transfer".to_string(),
+        label: "08 · Joint Split-Vote Safety & TimeoutNow Transfer".to_string(),
+        short_label: "Joint Transfer".to_string(),
+        category: "Reconfig & Transfer §3.10".to_string(),
+        summary: "Splits {A,B}, bridge C, and {D,E} mid-C_{old,new} so no dual-quorum split-brain can elect, then heals to commit C_new with lease-safe TimeoutNow handoff.".to_string(),
+        default_scrub_tick: 174,
         default_spec: spec,
     }
 }

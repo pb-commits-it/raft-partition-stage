@@ -48,6 +48,12 @@ pub fn encode_url_state(spec: &ScenarioSpec, scrub_tick: u64) -> Result<String, 
     if spec.flags.snapshot_chunk_entries != 2 {
         out.push_str(&format!("&sc={}", spec.flags.snapshot_chunk_entries));
     }
+    if spec.flags.require_learner_catchup {
+        out.push_str("&lc=1");
+    }
+    if spec.flags.transfer_leadership_on_stepdown {
+        out.push_str("&tl=1");
+    }
 
     if !spec.events.is_empty() {
         out.push_str("&e=");
@@ -142,6 +148,8 @@ pub fn decode_url_state(raw: &str) -> Result<(ScenarioSpec, u64), String> {
                     .parse::<u64>()
                     .map_err(|_| "invalid snapshot_chunk_entries")?;
             }
+            "lc" => flags.require_learner_catchup = parse_bool01(v)?,
+            "tl" => flags.transfer_leadership_on_stepdown = parse_bool01(v)?,
             "e" => events_raw = Some(v),
             // Safely ignore display URL flags if present.
             "theme" | "still" | "y" => {}
@@ -302,6 +310,7 @@ fn encode_event(ev: &ScheduledEvent) -> String {
             fmt_opt_u32(*drop_chunk),
             fmt_opt_u32(*duplicate_chunk)
         ),
+        EventAction::TransferLeadership { target } => format!("T:{t}:{}", target.0),
     }
 }
 
@@ -427,6 +436,14 @@ fn decode_event(token: &str, node_count: u8) -> Result<ScheduledEvent, String> {
                 drop_chunk: parse_opt_u32(parts[4])?,
                 reorder_delay_ticks: parts[5].parse().map_err(|_| "invalid reorder_delay")?,
                 duplicate_chunk: parse_opt_u32(parts[6])?,
+            }
+        }
+        "T" => {
+            if parts.len() != 3 {
+                return Err("malformed T event".to_string());
+            }
+            EventAction::TransferLeadership {
+                target: NodeId(parts[2].parse().map_err(|_| "invalid transfer target")?),
             }
         }
         other => return Err(format!("unknown event code: {other}")),

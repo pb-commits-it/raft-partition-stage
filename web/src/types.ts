@@ -13,6 +13,8 @@ export interface RaftFlags {
   lease_duration: number;
   snapshot_threshold?: number;
   snapshot_chunk_entries?: number;
+  require_learner_catchup?: boolean;
+  transfer_leadership_on_stepdown?: boolean;
 }
 
 export type EventAction =
@@ -44,7 +46,8 @@ export type EventAction =
         reorder_delay_ticks: number;
         duplicate_chunk: number | null;
       };
-    };
+    }
+  | { TransferLeadership: { target: number } };
 
 export interface ScheduledEvent {
   at_tick: number;
@@ -244,6 +247,10 @@ export interface SimMetrics {
   snapshot_chunks_dropped: number;
   snapshot_chunks_reordered: number;
   snapshot_chunks_duplicated: number;
+  split_vote_rounds: number;
+  timeout_now_transfers: number;
+  joint_config_transitions: number;
+  config_rollbacks: number;
 }
 
 export interface CounterfactualSummary {

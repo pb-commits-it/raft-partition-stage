@@ -99,6 +99,10 @@ pub struct RaftFlags {
     pub snapshot_threshold: u64,
     #[serde(default = "default_snapshot_chunk_entries")]
     pub snapshot_chunk_entries: u64,
+    #[serde(default)]
+    pub require_learner_catchup: bool,
+    #[serde(default)]
+    pub transfer_leadership_on_stepdown: bool,
 }
 
 impl Default for RaftFlags {
@@ -114,6 +118,8 @@ impl Default for RaftFlags {
             lease_duration: 12,
             snapshot_threshold: 0,
             snapshot_chunk_entries: 2,
+            require_learner_catchup: false,
+            transfer_leadership_on_stepdown: false,
         }
     }
 }
@@ -284,6 +290,8 @@ pub enum RpcPayload {
         candidate_id: NodeId,
         last_log_index: u64,
         last_log_term: u64,
+        #[serde(default)]
+        is_leadership_transfer: bool,
     },
     RequestVoteResp {
         term: u64,
@@ -329,6 +337,10 @@ pub enum RpcPayload {
         received_chunks_mask: u64,
         snapshot_complete: bool,
     },
+    TimeoutNowReq {
+        term: u64,
+        from_leader: NodeId,
+    },
 }
 
 impl RpcPayload {
@@ -349,6 +361,7 @@ impl RpcPayload {
             Self::AppendEntriesResp { .. } => "AppendResp",
             Self::InstallSnapshotReq { .. } => "InstallSnapshot",
             Self::InstallSnapshotResp { .. } => "InstallSnapshotResp",
+            Self::TimeoutNowReq { .. } => "TimeoutNow",
         }
     }
 
@@ -362,7 +375,8 @@ impl RpcPayload {
             | Self::AppendEntriesReq { term, .. }
             | Self::AppendEntriesResp { term, .. }
             | Self::InstallSnapshotReq { term, .. }
-            | Self::InstallSnapshotResp { term, .. } => *term,
+            | Self::InstallSnapshotResp { term, .. }
+            | Self::TimeoutNowReq { term, .. } => *term,
         }
     }
 
@@ -537,6 +551,9 @@ pub enum EventAction {
         reorder_delay_ticks: u64,
         duplicate_chunk: Option<u32>,
     },
+    TransferLeadership {
+        target: NodeId,
+    },
 }
 
 /// Complete deterministic input specification for a cluster simulation run.
@@ -640,10 +657,14 @@ impl ScenarioSpec {
     pub fn uses_v2_features(&self) -> bool {
         self.flags.snapshot_threshold != 0
             || self.flags.snapshot_chunk_entries != 2
+            || self.flags.require_learner_catchup
+            || self.flags.transfer_leadership_on_stepdown
             || self.events.iter().any(|ev| {
                 matches!(
                     ev.action,
-                    EventAction::TriggerSnapshot { .. } | EventAction::SetSnapshotChunkFault { .. }
+                    EventAction::TriggerSnapshot { .. }
+                        | EventAction::SetSnapshotChunkFault { .. }
+                        | EventAction::TransferLeadership { .. }
                 )
             })
     }
@@ -789,6 +810,11 @@ fn validate_action(action: &EventAction, node_count: u8) -> Result<(), String> {
                 }
             }
         }
+        EventAction::TransferLeadership { target } => {
+            if target.0 >= node_count {
+                return Err("TransferLeadership target node out of range".to_string());
+            }
+        }
     }
     Ok(())
 }
@@ -925,6 +951,10 @@ pub struct SimMetrics {
     pub snapshot_chunks_dropped: u64,
     pub snapshot_chunks_reordered: u64,
     pub snapshot_chunks_duplicated: u64,
+    pub split_vote_rounds: u32,
+    pub timeout_now_transfers: u32,
+    pub joint_config_transitions: u32,
+    pub config_rollbacks: u32,
 }
 
 /// Full output produced by `run_simulation`.
