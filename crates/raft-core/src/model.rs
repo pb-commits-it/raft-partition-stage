@@ -84,6 +84,10 @@ fn default_snapshot_chunk_entries() -> u64 {
     2
 }
 
+fn default_clock_drift_bound_milli() -> u32 {
+    1_000
+}
+
 /// Configurable Raft protocol flags and timers (in logical ticks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaftFlags {
@@ -103,6 +107,19 @@ pub struct RaftFlags {
     pub require_learner_catchup: bool,
     #[serde(default)]
     pub transfer_leadership_on_stepdown: bool,
+    /// Relative clock-drift safety margin (`1000` = 1.0x, `1500` = 1.5x, `2000` = 2.0x).
+    /// Bounds relative rate divergence between the lease holder and voters.
+    #[serde(default = "default_clock_drift_bound_milli")]
+    pub clock_drift_bound_milli: u32,
+}
+
+impl RaftFlags {
+    /// Computes the effective leader lease window in local milli-ticks adjusted by the
+    /// configured relative clock-drift bound (`lease_duration * 1_000_000 / bound`).
+    pub fn effective_lease_milli(&self) -> u64 {
+        self.lease_duration.saturating_mul(1_000_000)
+            / u64::from(self.clock_drift_bound_milli.max(1_000))
+    }
 }
 
 impl Default for RaftFlags {
@@ -120,6 +137,7 @@ impl Default for RaftFlags {
             snapshot_chunk_entries: 2,
             require_learner_catchup: false,
             transfer_leadership_on_stepdown: false,
+            clock_drift_bound_milli: 1_000,
         }
     }
 }
@@ -632,6 +650,13 @@ impl ScenarioSpec {
                 "snapshot_chunk_entries must be in 1..={MAX_SNAPSHOT_CHUNK_ENTRIES}"
             ));
         }
+        if self.flags.clock_drift_bound_milli < 1_000
+            || self.flags.clock_drift_bound_milli > MAX_CLOCK_RATE_MILLI
+        {
+            return Err(format!(
+                "clock_drift_bound_milli must be in 1000..={MAX_CLOCK_RATE_MILLI}"
+            ));
+        }
         if self.initial_voters.is_empty() {
             return Err("initial_voters cannot be empty".to_string());
         }
@@ -659,6 +684,7 @@ impl ScenarioSpec {
             || self.flags.snapshot_chunk_entries != 2
             || self.flags.require_learner_catchup
             || self.flags.transfer_leadership_on_stepdown
+            || self.flags.clock_drift_bound_milli != 1_000
             || self.events.iter().any(|ev| {
                 matches!(
                     ev.action,

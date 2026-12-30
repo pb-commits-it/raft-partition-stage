@@ -1062,6 +1062,9 @@ fn compute_canonical_trace_hash(
         h.update_u64(spec.flags.snapshot_chunk_entries);
         h.update_u8(u8::from(spec.flags.require_learner_catchup));
         h.update_u8(u8::from(spec.flags.transfer_leadership_on_stepdown));
+        if spec.flags.clock_drift_bound_milli != 1_000 {
+            h.update_u64(u64::from(spec.flags.clock_drift_bound_milli));
+        }
         h.update_u64(u64::from(metrics.snapshots_taken));
         h.update_u64(u64::from(metrics.snapshots_installed));
         h.update_u64(metrics.snapshot_chunks_sent);

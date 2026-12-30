@@ -2094,8 +2094,7 @@ impl RaftNode {
             .insert(self.id, self.local_clock_milli);
         let quorum_send = self.config.quorum_value(&self.peer_acked_send_milli);
         if quorum_send > 0 {
-            let candidate_until =
-                quorum_send.saturating_add(flags.lease_duration.saturating_mul(1_000));
+            let candidate_until = quorum_send.saturating_add(flags.effective_lease_milli());
             self.lease_until_local = self.lease_until_local.max(candidate_until);
         }
     }

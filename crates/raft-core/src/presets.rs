@@ -74,6 +74,7 @@ pub fn all_presets() -> Vec<PresetMetadata> {
         preset_figure8_commit(),
         preset_snapshot_chunk_chaos(),
         preset_joint_split_vote_transfer(),
+        preset_read_drift_boundary(),
     ]
 }
 
@@ -535,6 +536,76 @@ fn preset_joint_split_vote_transfer() -> PresetMetadata {
         category: "Reconfig & Transfer §3.10".to_string(),
         summary: "Splits {A,B}, bridge C, and {D,E} mid-C_{old,new} so no dual-quorum split-brain can elect, then heals to commit C_new with lease-safe TimeoutNow handoff.".to_string(),
         default_scrub_tick: 174,
+        default_spec: spec,
+    }
+}
+
+fn preset_read_drift_boundary() -> PresetMetadata {
+    let mut flags = base_flags();
+    flags.pre_vote = true;
+    flags.check_quorum = true;
+    flags.read_mode = ReadMode::LeaseRead;
+    flags.lease_duration = 12;
+    flags.election_timeout_min = 15;
+    flags.election_timeout_max = 28;
+    flags.heartbeat_interval = 5;
+    flags.clock_drift_bound_milli = 1_000;
+
+    let mut events = vec![
+        ScheduledEvent {
+            at_tick: 34,
+            action: EventAction::ClientPut {
+                target: None,
+                key: "x".to_string(),
+                value: 1,
+            },
+        },
+        ScheduledEvent {
+            at_tick: 45,
+            action: EventAction::SetClockRate {
+                node: NodeId(0),
+                rate_milli: 50,
+            },
+        },
+    ];
+    for p in 1..5u8 {
+        events.push(link_event(46, 0, p, false, false));
+        events.push(link_event(46, p, 0, false, false));
+    }
+    events.push(ScheduledEvent {
+        at_tick: 96,
+        action: EventAction::ClientPut {
+            target: None,
+            key: "x".to_string(),
+            value: 2,
+        },
+    });
+    events.push(ScheduledEvent {
+        at_tick: 118,
+        action: EventAction::ClientGet {
+            target: Some(NodeId(0)),
+            key: "x".to_string(),
+        },
+    });
+    events.push(ScheduledEvent {
+        at_tick: 136,
+        action: EventAction::ClientGet {
+            target: None,
+            key: "x".to_string(),
+        },
+    });
+
+    let mut spec = ScenarioSpec::new(5, 19, 160, flags);
+    spec.preset_id = "read-drift-boundary".to_string();
+    spec.events = events;
+
+    PresetMetadata {
+        id: "read-drift-boundary".to_string(),
+        label: "09 · LeaseRead vs ReadIndex Clock-Drift Boundary".to_string(),
+        short_label: "Read Drift Probe".to_string(),
+        category: "Linearizability / Drift".to_string(),
+        summary: "Calibrates the exact relative clock-drift phase boundary where LeaseRead flips to stale reads (50/25/10 milli-ticks at 1.0×/1.5×/2.0× drift bounds) while ReadIndex remains linearizable.".to_string(),
+        default_scrub_tick: 120,
         default_spec: spec,
     }
 }

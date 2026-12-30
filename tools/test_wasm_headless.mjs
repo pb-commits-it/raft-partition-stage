@@ -21,6 +21,7 @@ assert.equal(
 const instance = new WebAssembly.Instance(wasmMod, {});
 const ex = instance.exports;
 assert.equal(ex.raft_abi_version(), 1);
+assert.equal(ex.raft_abi_minor_version(), 2);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -44,9 +45,9 @@ function callWithJson(fn, obj) {
 const presetsLen = ex.raft_presets_json() >>> 0;
 const presetsPayload = readOutput(presetsLen);
 assert.equal(presetsPayload.ok, true);
-assert.equal(presetsPayload.presets.length, 8, "Expected 8 presets");
+assert.equal(presetsPayload.presets.length, 9, "Expected 9 presets");
 
-// 2. Live x86_64 native vs wasm32 SHA-256 trace digest parity across all 6 presets
+// 2. Live x86_64 native vs wasm32 SHA-256 trace digest & probe parity across all 9 presets
 const targetDir = process.env.CARGO_TARGET_DIR
   ? path.resolve(process.env.CARGO_TARGET_DIR)
   : path.join(REPO_ROOT, "target");
@@ -55,7 +56,8 @@ const nativeDebugBin = path.join(targetDir, "debug", "raft_hash");
 const hashBin = fs.existsSync(nativeBin) ? nativeBin : nativeDebugBin;
 assert.ok(fs.existsSync(hashBin), `Missing native raft_hash binary at ${nativeBin} or ${nativeDebugBin}`);
 
-const nativeHashes = JSON.parse(execFileSync(hashBin, { encoding: "utf8" }));
+const nativeWithProbes = JSON.parse(execFileSync(hashBin, ["--with-probes"], { encoding: "utf8" }));
+const nativeHashes = nativeWithProbes.presets;
 
 for (const meta of presetsPayload.presets) {
   const res = callWithJson(ex.raft_run_simulation, { spec: meta.default_spec });
@@ -123,6 +125,30 @@ assert.equal(jointXferRes.linearizability.status, "Linearizable");
 assert.ok(jointXferRes.metrics.joint_config_transitions >= 1, "Expected joint_config_transitions >= 1");
 assert.ok(jointXferRes.metrics.timeout_now_transfers >= 1, "Expected timeout_now_transfers >= 1");
 
+// 4d. Clock-drift read anomaly probe parity (x86_64 == wasm32) and cached last_spec isolation
+const driftMeta = presetsPayload.presets.find((p) => p.id === "read-drift-boundary");
+assert.ok(driftMeta, "Expected read-drift-boundary preset");
+const beforeProbeDetail = readOutput(ex.raft_get_tick_detail(50) >>> 0);
+assert.equal(beforeProbeDetail.ok, true);
+const probeRes = callWithJson(ex.raft_run_read_probe, {
+  spec: driftMeta.default_spec,
+  target_node: 0,
+  fault_tick: 45,
+});
+assert.equal(probeRes.ok, true, `raft_run_read_probe failed: ${JSON.stringify(probeRes)}`);
+assert.equal(probeRes.report.critical_lease_break_rate_milli, 50);
+assert.equal(probeRes.report.read_index_always_linearizable, true);
+assert.equal(probeRes.report.all_safety_passed, true);
+assert.equal(
+  probeRes.report.probe_sha256,
+  nativeWithProbes.read_probe_sha256,
+  "x86_64 vs wasm32 read_probe_sha256 mismatch"
+);
+// Confirm raft_run_read_probe never overwrote cached last_spec (still joint-split-vote-transfer).
+const afterProbeDetail = readOutput(ex.raft_get_tick_detail(50) >>> 0);
+assert.equal(afterProbeDetail.ok, true);
+assert.deepEqual(afterProbeDetail.detail, beforeProbeDetail.detail, "raft_run_read_probe mutated cached last_spec");
+
 // 5. URL encode/decode round-trip via WASM
 const encRes = callWithJson(ex.raft_encode_url, { spec: asymPvSpec, tick: 64 });
 assert.equal(encRes.ok, true);
@@ -177,5 +203,5 @@ const peakBytes = ex.memory.buffer.byteLength;
 assert.ok(peakBytes <= 16 * 1024 * 1024, `WASM memory ${peakBytes} B exceeded 16 MiB stress bound`);
 
 console.log(
-  `test_wasm_headless.mjs: PASS (8/8 presets, 8/8 x86_64==wasm32 SHA-256 parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
+  `test_wasm_headless.mjs: PASS (9/9 presets, 9/9 x86_64==wasm32 SHA-256 + probe parity, 3x 400t/128-PUT stress peak=${(peakBytes / (1024 * 1024)).toFixed(2)} MiB, 0 host imports, ${wasmBytes.length} B)`
 );

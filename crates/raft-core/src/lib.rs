@@ -8,6 +8,7 @@ pub mod model;
 pub mod network;
 pub mod presets;
 pub mod raft;
+pub mod read_probe;
 pub mod rng;
 pub mod sha256;
 pub mod sim;
@@ -31,6 +32,10 @@ pub use model::{
 };
 pub use presets::{
     all_presets, compute_counterfactuals, preset_spec, CounterfactualSummary, PresetMetadata,
+};
+pub use read_probe::{
+    run_read_anomaly_probe, ReadProbeOutcome, ReadProbePoint, ReadProbeReport, ReadProbeRequest,
+    DEFAULT_PROBE_RATES_MILLI, MAX_PROBE_SAMPLES,
 };
 pub use sim::{run_simulation, run_simulation_compact, run_simulation_detail_at};
 pub use url_codec::{decode_url_state, encode_url_state, MAX_URL_LEN};

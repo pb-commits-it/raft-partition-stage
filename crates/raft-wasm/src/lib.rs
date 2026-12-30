@@ -8,9 +8,10 @@
 
 use raft_core::{
     all_presets, check_linearizability, compute_counterfactuals, decode_url_state,
-    encode_url_state, run_simulation_compact, run_simulation_detail_at, ClientOpRecord,
-    CounterfactualSummary, LinearizabilityResult, MessageTrace, PresetMetadata, SafetyAudit,
-    ScenarioSpec, SimMetrics, TickDetail, TickSummary,
+    encode_url_state, run_read_anomaly_probe, run_simulation_compact, run_simulation_detail_at,
+    ClientOpRecord, CounterfactualSummary, LinearizabilityResult, MessageTrace, PresetMetadata,
+    ReadProbeReport, ReadProbeRequest, SafetyAudit, ScenarioSpec, SimMetrics, TickDetail,
+    TickSummary,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -124,12 +125,26 @@ struct DecodeUrlResponse {
     tick: u64,
 }
 
+#[derive(Serialize)]
+struct ReadProbeResponse {
+    ok: bool,
+    report: ReadProbeReport,
+}
+
 /// Returns the major ABI version supported by this module.
 // SAFETY: unique C-ABI export scoped to the `raft-wasm` cdylib module.
 #[allow(unsafe_code)]
 #[no_mangle]
 pub extern "C" fn raft_abi_version() -> u32 {
     1
+}
+
+/// Returns the additive minor ABI version supported by this module (`2` for v0.2).
+// SAFETY: unique C-ABI export scoped to the `raft-wasm` cdylib module.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn raft_abi_minor_version() -> u32 {
+    2
 }
 
 /// Reserves `len` bytes in the internal input scratch buffer and returns its linear-memory offset,
@@ -294,6 +309,28 @@ pub extern "C" fn raft_decode_url(len: u32) -> u32 {
                 spec,
                 tick,
             }),
+            Err(e) => st.write_error(&e),
+        }
+    })
+}
+
+/// Runs a read-only clock-drift anomaly probe sweep without mutating cached `last_spec`.
+// SAFETY: unique C-ABI export scoped to the `raft-wasm` cdylib module.
+#[allow(unsafe_code)]
+#[no_mangle]
+pub extern "C" fn raft_run_read_probe(len: u32) -> u32 {
+    let n = len as usize;
+    STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        if n == 0 || n > st.input_buf.len() || n > MAX_INPUT_BYTES {
+            return st.write_error("input length out of bounds");
+        }
+        let req: ReadProbeRequest = match serde_json::from_slice(&st.input_buf[..n]) {
+            Ok(r) => r,
+            Err(e) => return st.write_error(&format!("invalid JSON request: {e}")),
+        };
+        match run_read_anomaly_probe(&req) {
+            Ok(report) => st.write_json(&ReadProbeResponse { ok: true, report }),
             Err(e) => st.write_error(&e),
         }
     })

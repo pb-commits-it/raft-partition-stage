@@ -15,6 +15,7 @@ export interface RaftFlags {
   snapshot_chunk_entries?: number;
   require_learner_catchup?: boolean;
   transfer_leadership_on_stepdown?: boolean;
+  clock_drift_bound_milli?: number;
 }
 
 export type EventAction =
@@ -289,6 +290,48 @@ export interface WasmBundleMeta {
   embeddedJsGzipBytes: number;
   embeddedJsBrotliBytes: number;
   wasmOptApplied?: boolean;
+}
+
+export type ReadProbeOutcome =
+  | "ServedLinearizable"
+  | "ServedStale"
+  | "ServedOtherViolation"
+  | "RejectedNotLeader"
+  | "AbortedLeaseExpired"
+  | "AbortedNotLeader"
+  | "PendingNeverServed"
+  | "NoReadObserved";
+
+export interface ReadProbeRequest {
+  spec: ScenarioSpec;
+  target_node: number;
+  fault_tick: number;
+  rate_milli_samples?: number[];
+}
+
+export interface ReadProbePoint {
+  rate_milli: number;
+  effective_lease_milli: number;
+  stale_local_status: "Linearizable" | "NonLinearizable" | "SearchBudgetExceeded";
+  stale_local_outcome: ReadProbeOutcome;
+  lease_read_status: "Linearizable" | "NonLinearizable" | "SearchBudgetExceeded";
+  lease_read_outcome: ReadProbeOutcome;
+  read_index_status: "Linearizable" | "NonLinearizable" | "SearchBudgetExceeded";
+  read_index_outcome: ReadProbeOutcome;
+  lease_read_stale_value: number | null;
+  read_index_latency_ticks: number | null;
+  offending_op_id: number | null;
+}
+
+export interface ReadProbeReport {
+  target_node: number;
+  fault_tick: number;
+  clock_drift_bound_milli: number;
+  critical_lease_break_rate_milli: number | null;
+  read_index_always_linearizable: boolean;
+  all_safety_passed: boolean;
+  points: ReadProbePoint[];
+  probe_sha256: string;
 }
 
 export const NODE_LABELS = ["A", "B", "C", "D", "E"] as const;

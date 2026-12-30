@@ -54,6 +54,9 @@ pub fn encode_url_state(spec: &ScenarioSpec, scrub_tick: u64) -> Result<String, 
     if spec.flags.transfer_leadership_on_stepdown {
         out.push_str("&tl=1");
     }
+    if spec.flags.clock_drift_bound_milli != 1_000 {
+        out.push_str(&format!("&db={}", spec.flags.clock_drift_bound_milli));
+    }
 
     if !spec.events.is_empty() {
         out.push_str("&e=");
@@ -150,6 +153,11 @@ pub fn decode_url_state(raw: &str) -> Result<(ScenarioSpec, u64), String> {
             }
             "lc" => flags.require_learner_catchup = parse_bool01(v)?,
             "tl" => flags.transfer_leadership_on_stepdown = parse_bool01(v)?,
+            "db" => {
+                flags.clock_drift_bound_milli = v
+                    .parse::<u32>()
+                    .map_err(|_| "invalid clock_drift_bound_milli")?;
+            }
             "e" => events_raw = Some(v),
             // Safely ignore display URL flags if present.
             "theme" | "still" | "y" => {}

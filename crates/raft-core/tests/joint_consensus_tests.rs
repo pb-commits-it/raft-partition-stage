@@ -206,6 +206,7 @@ fn lease_read_plus_random_transfer_leadership_100_seed_fuzz_stays_linearizable()
             snapshot_chunk_entries: 2,
             require_learner_catchup: seed % 5 == 0,
             transfer_leadership_on_stepdown: true,
+            ..RaftFlags::default()
         };
         let mut spec = ScenarioSpec::new(node_count, seed, 130, flags);
         if node_count == 5 && seed % 7 == 0 {
