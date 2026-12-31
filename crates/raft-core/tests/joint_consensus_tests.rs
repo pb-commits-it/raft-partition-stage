@@ -156,20 +156,24 @@ fn transfer_leadership_preserves_lease_read_linearizability_with_return_path_cut
         delayed_events.push(link_ev(76, p, 0, false, 1));
     }
     delayed_events.push(ScheduledEvent {
-        at_tick: 83,
+        at_tick: 80,
         action: EventAction::ClientPut {
             target: Some(NodeId(2)),
             key: "x".to_string(),
             value: 2,
         },
     });
-    delayed_events.push(ScheduledEvent {
-        at_tick: 88,
-        action: EventAction::ClientGet {
-            target: Some(NodeId(0)),
-            key: "x".to_string(),
-        },
-    });
+    // Probe old leader A across ticks 81..=90 (spanning inside A's pre-cut heartbeat lease window)
+    // so re-arming the lease after transfer abort would serve stale value 1 and fail linearizability.
+    for get_tick in 81..=90u64 {
+        delayed_events.push(ScheduledEvent {
+            at_tick: get_tick,
+            action: EventAction::ClientGet {
+                target: Some(NodeId(0)),
+                key: "x".to_string(),
+            },
+        });
+    }
 
     let mut delayed_spec = ScenarioSpec::new(5, 19, 120, flags);
     delayed_spec.events = delayed_events;
@@ -179,6 +183,29 @@ fn transfer_leadership_preserves_lease_read_linearizability_with_return_path_cut
         "delayed safety failed: {:?}",
         delayed_res.safety
     );
+    let delayed_put2 = delayed_res
+        .client_ops
+        .iter()
+        .find(|op| matches!(op.kind, ClientOpKind::Put { value: 2 }))
+        .expect("delayed PUT x=2 op");
+    assert_eq!(
+        delayed_put2.status,
+        ClientOpStatus::Completed,
+        "new leader C must commit x=2 after delayed TimeoutNow"
+    );
+    let gets_on_a_after_put_while_a_leads = delayed_res
+        .client_ops
+        .iter()
+        .filter(|op| matches!(op.kind, ClientOpKind::Get) && op.target_node == NodeId(0))
+        .filter(|op| op.invoke_tick > delayed_put2.return_tick.unwrap_or(u64::MAX))
+        .filter(|op| {
+            delayed_res.tick_details[op.invoke_tick as usize].nodes[0].role == Role::Leader
+        })
+        .count();
+    assert!(
+        gets_on_a_after_put_while_a_leads >= 1,
+        "expected at least one GET on old leader A after PUT x=2 completed while A still believed it led"
+    );
     let delayed_lin = check_linearizability(&delayed_res.client_ops);
     assert_eq!(
         delayed_lin.status,
@@ -186,6 +213,26 @@ fn transfer_leadership_preserves_lease_read_linearizability_with_return_path_cut
         "LeaseRead must stay linearizable even after transfer abort + delayed TimeoutNow: {:?}",
         delayed_lin
     );
+    for op in delayed_res
+        .client_ops
+        .iter()
+        .filter(|op| matches!(op.kind, ClientOpKind::Get) && op.target_node == NodeId(0))
+    {
+        assert_ne!(
+            op.output,
+            Some(ClientOutput::Value(Some(1))),
+            "old leader A served stale value 1 after post-abort delayed TimeoutNow: {:?}",
+            op
+        );
+        assert!(
+            matches!(
+                op.status,
+                ClientOpStatus::ReadAbortedLeaseExpired | ClientOpStatus::RejectedNotLeader
+            ),
+            "expected lease-expired abort or not-leader rejection on old leader A, got {:?}",
+            op
+        );
+    }
 }
 
 #[test]

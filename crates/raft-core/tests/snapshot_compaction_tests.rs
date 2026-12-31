@@ -7,7 +7,7 @@ use raft_core::{
 };
 use std::collections::BTreeMap;
 
-fn link_ev(at_tick: u64, from: u8, to: u8, up: bool) -> ScheduledEvent {
+fn link_ev_delay(at_tick: u64, from: u8, to: u8, up: bool, delay_ticks: u64) -> ScheduledEvent {
     ScheduledEvent {
         at_tick,
         action: EventAction::SetLink {
@@ -15,11 +15,15 @@ fn link_ev(at_tick: u64, from: u8, to: u8, up: bool) -> ScheduledEvent {
             to: NodeId(to),
             up,
             drop_heartbeats_only: false,
-            delay_ticks: 2,
+            delay_ticks,
             jitter_ticks: 0,
             drop_rate_pct: 0,
         },
     }
+}
+
+fn link_ev(at_tick: u64, from: u8, to: u8, up: bool) -> ScheduledEvent {
+    link_ev_delay(at_tick, from, to, up, 2)
 }
 
 #[test]
@@ -272,59 +276,70 @@ fn follower_crash_and_restart_mid_transfer_completes_without_stalling() {
         snapshot_chunk_entries: 1,
         ..RaftFlags::default()
     };
-    let mut events = Vec::new();
-    for p in 0..4u8 {
-        events.push(link_ev(24, p, 4, false));
-        events.push(link_ev(24, 4, p, false));
-    }
-    for i in 0..8u64 {
+    // Sweep crash offsets across the entire transfer window (ticks 81..=96) so crashes land
+    // after the leader has already recorded acknowledged chunks; if the leader OR-merged instead
+    // of replacing its ack bitmap with the follower's reported progress, wiped chunks would never
+    // be retransmitted and E would stall with an incomplete snapshot.
+    let mut stalled = Vec::new();
+    for crash_at in 81..=96u64 {
+        let mut events = Vec::new();
+        for p in 0..4u8 {
+            events.push(link_ev_delay(24, p, 4, false, 1));
+            events.push(link_ev_delay(24, 4, p, false, 1));
+        }
+        for i in 0..12u64 {
+            events.push(ScheduledEvent {
+                at_tick: 30 + i * 3,
+                action: EventAction::ClientPut {
+                    target: None,
+                    key: format!("k{i:02}"),
+                    value: (i as i64) + 1,
+                },
+            });
+        }
+        for n in 0..4u8 {
+            events.push(ScheduledEvent {
+                at_tick: 76,
+                action: EventAction::TriggerSnapshot { node: NodeId(n) },
+            });
+        }
+        for p in 0..4u8 {
+            events.push(link_ev_delay(80, p, 4, true, 1));
+            events.push(link_ev_delay(80, 4, p, true, 1));
+        }
         events.push(ScheduledEvent {
-            at_tick: 30 + i * 5,
-            action: EventAction::ClientPut {
-                target: None,
-                key: format!("k{i}"),
-                value: (i as i64) + 1,
-            },
+            at_tick: crash_at,
+            action: EventAction::CrashNode { node: NodeId(4) },
         });
-    }
-    // Leader A compacts all 8 keys into an 8-chunk snapshot (chunk_entries = 1).
-    events.push(ScheduledEvent {
-        at_tick: 76,
-        action: EventAction::TriggerSnapshot { node: NodeId(0) },
-    });
-    // Heal E at tick 80 so first 4 chunks are delivered, then crash and restart E mid-transfer.
-    for p in 0..4u8 {
-        events.push(link_ev(80, p, 4, true));
-        events.push(link_ev(80, 4, p, true));
-    }
-    events.push(ScheduledEvent {
-        at_tick: 86,
-        action: EventAction::CrashNode { node: NodeId(4) },
-    });
-    events.push(ScheduledEvent {
-        at_tick: 94,
-        action: EventAction::RestartNode { node: NodeId(4) },
-    });
+        events.push(ScheduledEvent {
+            at_tick: crash_at + 4,
+            action: EventAction::RestartNode { node: NodeId(4) },
+        });
 
-    let mut spec = ScenarioSpec::new(5, 19, 200, flags);
-    spec.events = events;
-    let res = run_simulation(&spec).expect("mid-transfer crash sim");
-    assert!(res.safety.all_passed(), "safety failed: {:?}", res.safety);
-    assert!(res.metrics.snapshots_installed >= 1);
-
-    let end = res.tick_details.last().expect("final tick");
-    let node_e = &end.nodes[4];
-    assert!(
-        node_e.snapshot_last_index >= 8,
-        "node E stalled after mid-transfer crash; snapshot_last_index={}",
-        node_e.snapshot_last_index
-    );
-    for i in 0..8u64 {
-        assert_eq!(
-            node_e.kv_store.get(&format!("k{i}")),
-            Some(&((i as i64) + 1))
+        let mut spec = ScenarioSpec::new(5, 19, 260, flags);
+        spec.events = events;
+        let res = run_simulation(&spec).expect("mid-transfer crash sim");
+        assert!(
+            res.safety.all_passed(),
+            "crash_at={crash_at} safety failed: {:?}",
+            res.safety
         );
+
+        let end = res.tick_details.last().expect("final tick");
+        let node_e = &end.nodes[4];
+        let all_keys_ok = res.metrics.snapshots_installed >= 1
+            && node_e.snapshot_last_index >= 12
+            && node_e.kv_store.len() == 12
+            && (0..12u64)
+                .all(|i| node_e.kv_store.get(&format!("k{i:02}")) == Some(&((i as i64) + 1)));
+        if !all_keys_ok {
+            stalled.push((crash_at, node_e.snapshot_last_index, node_e.kv_store.len()));
+        }
     }
+    assert!(
+        stalled.is_empty(),
+        "snapshot transfer stalled after follower wipe for crash offsets: {stalled:?}"
+    );
 }
 
 #[test]
@@ -553,101 +568,82 @@ fn three_node_check_quorum_leader_retains_leadership_during_snapshot_transfer() 
         snapshot_chunk_entries: 1,
         ..RaftFlags::default()
     };
+    // Transfer a 64-chunk snapshot (spanning multiple CheckQuorum intervals) to node C(2) while
+    // the third voter is crashed, verifying InstallSnapshotResp counts toward CheckQuorum liveness.
     let mut events = vec![
-        // Partition follower B(1) before writes while leader + C(2) commit 16 distinct keys.
-        link_ev(24, 0, 1, false),
-        link_ev(24, 1, 0, false),
-        link_ev(24, 2, 1, false),
-        link_ev(24, 1, 2, false),
+        link_ev_delay(24, 0, 2, false, 2),
+        link_ev_delay(24, 2, 0, false, 2),
+        link_ev_delay(24, 1, 2, false, 2),
+        link_ev_delay(24, 2, 1, false, 2),
     ];
-    for i in 0..16u64 {
+    for i in 0..64u64 {
         events.push(ScheduledEvent {
-            at_tick: 30 + i * 3,
+            at_tick: 28 + i * 2,
             action: EventAction::ClientPut {
                 target: None,
-                key: format!("m{i:02}"),
-                value: (i as i64) + 1,
+                key: format!("k{i:02}"),
+                value: (i as i64) + 100,
             },
         });
     }
-    // Compact on whichever node is leader (trigger on both A and C to cover initial election).
     events.push(ScheduledEvent {
-        at_tick: 86,
+        at_tick: 170,
         action: EventAction::TriggerSnapshot { node: NodeId(0) },
     });
     events.push(ScheduledEvent {
-        at_tick: 86,
-        action: EventAction::TriggerSnapshot { node: NodeId(2) },
-    });
-    // Now crash non-leader peer and heal B so the leader transfers 16 chunks (4+ heartbeats > election_timeout_min)
-    // relying on InstallSnapshotResp liveness acks to keep CheckQuorum satisfied.
-    events.push(ScheduledEvent {
-        at_tick: 90,
-        action: EventAction::SetLink {
-            from: NodeId(0),
-            to: NodeId(1),
-            up: true,
-            drop_heartbeats_only: false,
-            delay_ticks: 2,
-            jitter_ticks: 0,
-            drop_rate_pct: 0,
-        },
-    });
-    events.push(ScheduledEvent {
-        at_tick: 90,
-        action: EventAction::SetLink {
-            from: NodeId(1),
-            to: NodeId(0),
-            up: true,
-            drop_heartbeats_only: false,
-            delay_ticks: 2,
-            jitter_ticks: 0,
-            drop_rate_pct: 0,
-        },
-    });
-    events.push(ScheduledEvent {
-        at_tick: 90,
-        action: EventAction::SetLink {
-            from: NodeId(2),
-            to: NodeId(1),
-            up: true,
-            drop_heartbeats_only: false,
-            delay_ticks: 2,
-            jitter_ticks: 0,
-            drop_rate_pct: 0,
-        },
-    });
-    events.push(ScheduledEvent {
-        at_tick: 90,
-        action: EventAction::SetLink {
-            from: NodeId(1),
-            to: NodeId(2),
-            up: true,
-            drop_heartbeats_only: false,
-            delay_ticks: 2,
-            jitter_ticks: 0,
-            drop_rate_pct: 0,
-        },
+        at_tick: 170,
+        action: EventAction::TriggerSnapshot { node: NodeId(1) },
     });
 
-    // Determine initial leader on seed 7 (3 nodes) -> leader is C(2); crash A(0) at tick 90.
-    events.push(ScheduledEvent {
-        at_tick: 90,
-        action: EventAction::CrashNode { node: NodeId(0) },
-    });
+    // Identify the active leader among {A, B} at tick 170 before crashing its peer at tick 174.
+    let mut probe = ScenarioSpec::new(3, 19, 172, flags);
+    probe.events = events.clone();
+    let pre = run_simulation(&probe).expect("probe sim");
+    let at170 = &pre.tick_details[170];
+    let leader = at170
+        .nodes
+        .iter()
+        .position(|n| n.role == Role::Leader)
+        .expect("active leader at tick 170") as u8;
+    assert!(leader < 2, "expected leader among A/B, got {leader}");
+    let other = 1 - leader;
+    let leader_term = at170.nodes[leader as usize].current_term;
 
-    let mut spec = ScenarioSpec::new(3, 7, 190, flags);
+    events.push(ScheduledEvent {
+        at_tick: 174,
+        action: EventAction::CrashNode {
+            node: NodeId(other),
+        },
+    });
+    for (u, v) in [(leader, 2u8), (2u8, leader)] {
+        events.push(link_ev_delay(174, u, v, true, 2));
+    }
+
+    let mut spec = ScenarioSpec::new(3, 19, 330, flags);
     spec.events = events;
-    let res = run_simulation(&spec).expect("3-node CheckQuorum snapshot liveness sim");
+    let res = run_simulation(&spec).expect("3-node CheckQuorum long snapshot transfer sim");
     assert!(res.safety.all_passed(), "safety failed: {:?}", res.safety);
-    assert_eq!(
-        res.metrics.max_term, 1,
-        "leader should never falsely step down under CheckQuorum during InstallSnapshot transfer"
-    );
+    for td in res.tick_details.iter().skip(174) {
+        let l = &td.nodes[leader as usize];
+        assert!(
+            l.role == Role::Leader && l.current_term == leader_term,
+            "tick {}: leader {} lost leadership during long InstallSnapshot transfer (role={:?}, term={})",
+            td.tick,
+            leader,
+            l.role,
+            l.current_term
+        );
+    }
     assert!(res.metrics.snapshots_installed >= 1);
     let end = res.tick_details.last().expect("final tick");
-    assert_eq!(end.nodes[2].role, Role::Leader);
-    assert_eq!(end.nodes[1].kv_store.len(), 16);
+    let node_c = &end.nodes[2];
+    assert_eq!(node_c.kv_store.len(), 64);
+    for i in 0..64u64 {
+        assert_eq!(
+            node_c.kv_store.get(&format!("k{i:02}")),
+            Some(&((i as i64) + 100))
+        );
+    }
 }
 
 #[test]
